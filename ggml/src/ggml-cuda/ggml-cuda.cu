@@ -4421,6 +4421,23 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
 
     ggml_cuda_set_device(cuda_ctx->device);
+    static const bool profile = std::getenv("LLAMA_PP_CUDA_PROFILE") != nullptr;
+    cudaEvent_t profile_start = nullptr;
+    cudaEvent_t profile_end = nullptr;
+    const int64_t host_start = profile ? ggml_time_us() : 0;
+    uint64_t captures_before = 0, instances_before = 0, updates_before = 0;
+#ifdef USE_CUDA_GRAPH
+    if (profile) {
+        captures_before = cuda_ctx->cuda_graph_captures;
+        instances_before = cuda_ctx->cuda_graph_instantiations;
+        updates_before = cuda_ctx->cuda_graph_updates;
+    }
+#endif
+    if (profile) {
+        CUDA_CHECK(cudaEventCreate(&profile_start));
+        CUDA_CHECK(cudaEventCreate(&profile_end));
+        CUDA_CHECK(cudaEventRecord(profile_start, cuda_ctx->stream()));
+    }
 
     bool use_cuda_graph             = false;
     bool cuda_graph_update_required = false;
@@ -4478,6 +4495,23 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
     }
     ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, use_cuda_graph, cuda_graph_update_required, graph_key);
 
+    if (profile) {
+        CUDA_CHECK(cudaEventRecord(profile_end, cuda_ctx->stream()));
+        CUDA_CHECK(cudaEventSynchronize(profile_end));
+        float gpu_ms;
+        CUDA_CHECK(cudaEventElapsedTime(&gpu_ms, profile_start, profile_end));
+        CUDA_CHECK(cudaEventDestroy(profile_start));
+        CUDA_CHECK(cudaEventDestroy(profile_end));
+#ifdef USE_CUDA_GRAPH
+        captures_before = cuda_ctx->cuda_graph_captures - captures_before;
+        instances_before = cuda_ctx->cuda_graph_instantiations - instances_before;
+        updates_before = cuda_ctx->cuda_graph_updates - updates_before;
+#endif
+        GGML_LOG_INFO("PP CUDA device=%d uid=%llu graph=%d capture_or_update=%d host_us=%lld gpu_ms=%.3f captures=%llu instances=%llu updates=%llu\n",
+                cuda_ctx->device, (unsigned long long) cgraph->uid, use_cuda_graph, cuda_graph_update_required,
+                (long long) (ggml_time_us() - host_start), gpu_ms,
+                (unsigned long long) captures_before, (unsigned long long) instances_before, (unsigned long long) updates_before);
+    }
     return GGML_STATUS_SUCCESS;
 }
 
@@ -5708,8 +5742,31 @@ static bool ggml_backend_cuda_get_graph_stats(ggml_backend_t backend, ggml_backe
     return true;
 }
 
+static void ggml_backend_cuda_retain_graph(ggml_backend_t backend, ggml_cgraph * graph, bool retain) {
+#ifdef USE_CUDA_GRAPH
+    auto * ctx = static_cast<ggml_backend_cuda_context *>(backend->context);
+    ggml_cuda_set_device(ctx->device);
+    const void * key = ggml_cuda_graph_get_key(graph);
+    auto it = ctx->cuda_graphs.find(key);
+    if (it != ctx->cuda_graphs.end()) {
+        if (retain) {
+            it->second->retained = true;
+        } else {
+            ctx->cuda_graphs.erase(it);
+        }
+    }
+#else
+    GGML_UNUSED(backend);
+    GGML_UNUSED(graph);
+    GGML_UNUSED(retain);
+#endif
+}
+
 static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     GGML_UNUSED(reg);
+    if (strcmp(name, "ggml_backend_cuda_retain_graph") == 0) {
+        return (void *) ggml_backend_cuda_retain_graph;
+    }
     if (strcmp(name, "ggml_backend_comm_init") == 0) {
         return (void *)ggml_backend_cuda_comm_init;
     }

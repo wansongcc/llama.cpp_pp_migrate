@@ -6582,6 +6582,14 @@ struct test_moe_weighted_reduction : public test_case {
 
     bool run_whole_graph() override { return true; }
 
+    double max_nmse_err(ggml_backend_t backend) override {
+        auto * device = ggml_backend_get_device(backend);
+        if (strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(device)), "CUDA") == 0) {
+            return 0;
+        }
+        return test_case::max_nmse_err(backend);
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * experts;
         if (unaligned_experts) {

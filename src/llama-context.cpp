@@ -15,7 +15,9 @@
 #include "llama.h"
 
 #include <cinttypes>
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -525,9 +527,16 @@ llama_context::~llama_context() {
         for (auto & move : migration_pending->moves) {
             move->wait();
         }
+        migration_pending.reset();
     }
     if (runtime_candidate && runtime_candidate->sched) {
         ggml_backend_sched_synchronize(runtime_candidate->sched.get());
+    }
+    for (auto * runtime : {runtime_active.get(), runtime_candidate.get(), runtime_rollback.get()}) {
+        if (runtime) {
+            runtime->prepared_transfer.reset();
+            runtime->prepared_replay.reset();
+        }
     }
 
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
@@ -708,10 +717,151 @@ void llama_context::migrate_layers_sync(
     }
 }
 
-uint64_t llama_context::migrate_layers_async_begin(
-        int32_t first, int32_t end, ggml_backend_dev_t destination) {
+std::vector<ggml_backend_dev_t> llama_context::migration_layer_devices(
+        int32_t first, int32_t end, ggml_backend_dev_t destination) const {
+    const auto & active = active_runtime();
+    if (active.layer_devices.empty() || first < 0 || first >= end || size_t(end) > active.layer_devices.size()) {
+        throw std::invalid_argument("invalid experimental layer migration interval");
+    }
+    const auto source = active.layer_devices[first];
+    auto next_devices = active.layer_devices;
+    for (int32_t il = first; il < end; ++il) {
+        if (active.layer_devices[il] != source || source == destination) {
+            throw std::invalid_argument("migration must move a single PP stage interval to another device");
+        }
+        next_devices[il] = destination;
+    }
+    validate_layer_devices(next_devices);
+    const auto device_index = [&](ggml_backend_dev_t dev) {
+        return std::find_if(model.devices.begin(), model.devices.end(),
+                [dev](const llama_device & d) { return d.dev == dev; }) - model.devices.begin();
+    };
+    if (std::abs(device_index(source) - device_index(destination)) != 1) {
+        throw std::invalid_argument("migration destination must be an adjacent PP device");
+    }
+    if (std::find(validated_layer_placements.begin(), validated_layer_placements.end(), next_devices) ==
+            validated_layer_placements.end()) {
+        throw std::invalid_argument("migration layout was not validated before generation");
+    }
+
+    return next_devices;
+}
+
+size_t llama_context::prepare_layer_migration_candidate(
+        int32_t first, int32_t end, ggml_backend_dev_t destination, int64_t warmup_frontier, bool prepare_transfer, bool prepare_replay, bool prepare_source_capture) {
     if (migration_pending) {
         throw std::runtime_error("another layer migration is pending");
+    }
+    auto * mem = dynamic_cast<llama_memory_hybrid *>(memory.get());
+    if (!mem || !mem->is_append_only()) {
+        throw std::invalid_argument("candidate preparation requires append-only hybrid memory");
+    }
+    if (prepare_replay && (!prepare_transfer || warmup_frontier < 0)) {
+        throw std::invalid_argument("prepared replay requires transfer preparation and a warmup frontier");
+    }
+    auto devices = migration_layer_devices(first, end, destination);
+    synchronize();
+    std::vector<llama_memory_layer_move_ptr> moves;
+    for (int32_t il = first; il < end; ++il) {
+        moves.push_back(mem->prepare_layer_move(il, destination));
+    }
+    if (!runtime_candidate || runtime_candidate->layer_devices != devices) {
+        runtime_candidate = std::make_unique<placement_runtime>();
+        runtime_candidate->layer_devices = devices;
+        runtime_candidate->layers = active_runtime().layers;
+        for (int32_t il = first; il < end; ++il) {
+            runtime_candidate->layers[il] = &model.layer_on_device(il, destination);
+        }
+        runtime_candidate->placement_epoch = active_runtime().placement_epoch + 1;
+        runtime_candidate->generation = next_runtime_generation++;
+        runtime_candidate->backend_buf_exp_size.assign(backend_ptrs.size(), 0);
+    }
+    runtime_candidate->prepared_transfer.reset();
+    runtime_candidate->prepared_replay.reset();
+    runtime_candidate->prepared_source_capture.reset();
+    runtime_candidate->placement_epoch = active_runtime().placement_epoch + 1;
+    runtime_candidate->memory_view = mem->clone_active_view(devices);
+    runtime_candidate->state_ready = false;
+    runtime_candidate->state_frontier = runtime_candidate->memory_view->frontier;
+    sched_reserve(*runtime_candidate);
+    if (warmup_frontier >= 0) {
+        if (uint64_t(warmup_frontier) < runtime_candidate->memory_view->frontier ||
+                uint64_t(warmup_frontier) + 3 > cparams.n_ctx || cparams.n_seq_max != 1 || cparams.cb_eval) {
+            throw std::invalid_argument("invalid candidate warmup frontier");
+        }
+        warmup_placement_runtime(*runtime_candidate, 3, warmup_frontier);
+        active_runtime().capture_layer = first;
+    }
+    if (prepare_replay) {
+        auto replay = create_layer_replay_runtime(*runtime_candidate, first, end, true);
+        warmup_placement_runtime(*replay, 3, warmup_frontier);
+        runtime_candidate->prepared_replay = std::move(replay);
+    }
+    if (prepare_source_capture && prepare_replay && std::getenv("LLAMA_PP_GDN_PACK_CAPTURE") && std::getenv("LLAMA_PP_GDN_PACK_PREWARM") &&
+            model.arch == LLM_ARCH_QWEN35MOE && end == first + 1 && model.hparams.is_recr(first)) {
+        auto source_capture = std::make_unique<placement_runtime>();
+        auto & active = active_runtime();
+        source_capture->layer_devices = active.layer_devices;
+        source_capture->layers = active.layers;
+        source_capture->graph_layers_override = &active.layers;
+        source_capture->placement_epoch = active.placement_epoch;
+        source_capture->generation = active.generation;
+        source_capture->memory_view = mem->clone_active_view();
+        source_capture->prepared_source_view_generation = active.memory_view->generation;
+        source_capture->state_frontier = source_capture->memory_view->frontier;
+        source_capture->backend_buf_exp_size.assign(backend_ptrs.size(), 0);
+        sched_reserve(*source_capture);
+        source_capture->capture_layer = first;
+        source_capture->prepared_gdn_layer = first;
+        warmup_placement_runtime(*source_capture, 3, warmup_frontier);
+        runtime_candidate->prepared_source_capture = std::move(source_capture);
+    }
+    if (prepare_transfer) {
+        std::vector<std::pair<ggml_tensor *, ggml_tensor *>> tensors;
+        for (int32_t il = first; il < end; ++il) {
+            const auto src = mem->layer_state_tensors(il);
+            const auto dst = mem->layer_state_tensors(runtime_candidate->memory_view, il);
+            if (src.size() != dst.size()) {
+                throw std::runtime_error("prepared transfer tensor count mismatch");
+            }
+            for (size_t i = 0; i < src.size(); ++i) {
+                tensors.emplace_back(src[i], dst[i]);
+            }
+        }
+        runtime_candidate->prepared_transfer = std::make_unique<llama_memory_transfer>(tensors, 65536);
+        runtime_candidate->prepared_transfer->prepare_worker();
+    }
+    size_t bytes = 0;
+    for (size_t size : runtime_candidate->backend_buf_exp_size) {
+        bytes += size;
+    }
+    if (runtime_candidate->prepared_replay) {
+        const auto & replay = *runtime_candidate->prepared_replay;
+        for (const auto & backend : replay.replay_backends) {
+            bytes += ggml_backend_sched_get_buffer_size(replay.sched.get(), backend.get());
+        }
+    }
+    if (runtime_candidate->prepared_source_capture) {
+        for (auto * backend : backend_ptrs) {
+            bytes += ggml_backend_sched_get_buffer_size(runtime_candidate->prepared_source_capture->sched.get(), backend);
+        }
+    }
+    return bytes;
+}
+
+const llama_decode_graph_stats & llama_context::get_last_decode_graph_stats() const {
+    return last_decode_graph_stats;
+}
+
+uint64_t llama_context::migrate_layers_async_begin(
+        int32_t first, int32_t end, ggml_backend_dev_t destination,
+        size_t transfer_chunk_bytes, size_t journal_capacity, bool gdn_migration, bool gdn_target_gpu) {
+    if (migration_pending) {
+        throw std::runtime_error("another layer migration is pending");
+    }
+    if (transfer_chunk_bytes && (journal_capacity == 0 || cparams.n_seq_max != 1 || cparams.cb_eval ||
+            model.hparams.n_embd_inp() != model.hparams.n_embd || model.hparams.f_embedding_scale != 0.0f || !loras->empty())) {
+        throw std::invalid_argument("background migration requires single-sequence replay");
     }
     last_layer_migration_stats = {};
     const int64_t total_start_us = ggml_time_us();
@@ -730,27 +880,15 @@ uint64_t llama_context::migrate_layers_async_begin(
     if (!mem->is_append_only()) {
         throw std::invalid_argument("layer migration requires append-only state");
     }
+    const bool gdn_enabled = transfer_chunk_bytes && (gdn_migration || std::getenv("LLAMA_PP_GDN_MIGRATION"));
+    if (gdn_enabled && (model.arch != LLM_ARCH_QWEN35MOE || end != first + 1 || !model.hparams.is_recr(first))) {
+        throw std::invalid_argument("GDN migration requires one Qwen35MoE recurrent layer");
+    }
     const auto source = active.layer_devices[first];
-    auto next_devices = active.layer_devices;
+    auto next_devices = migration_layer_devices(first, end, destination);
     auto next_layers = active.layers;
     for (int32_t il = first; il < end; ++il) {
-        if (active.layer_devices[il] != source || source == destination) {
-            throw std::invalid_argument("migration must move a single PP stage interval to another device");
-        }
-        next_devices[il] = destination;
         next_layers[il] = &model.layer_on_device(il, destination);
-    }
-    validate_layer_devices(next_devices);
-    const auto device_index = [&](ggml_backend_dev_t dev) {
-        return std::find_if(model.devices.begin(), model.devices.end(),
-                [dev](const llama_device & d) { return d.dev == dev; }) - model.devices.begin();
-    };
-    if (std::abs(device_index(source) - device_index(destination)) != 1) {
-        throw std::invalid_argument("migration destination must be an adjacent PP device");
-    }
-    if (std::find(validated_layer_placements.begin(), validated_layer_placements.end(), next_devices) ==
-            validated_layer_placements.end()) {
-        throw std::invalid_argument("migration layout was not validated before generation");
     }
 
     const int64_t synchronize_start_us = ggml_time_us();
@@ -765,7 +903,11 @@ uint64_t llama_context::migrate_layers_async_begin(
     pending->request_id = next_migration_request_id++;
     pending->source_generation = active.generation;
     pending->source_view_generation = active.memory_view->generation;
+    pending->gdn_enabled = gdn_enabled;
+    pending->gdn_capture_profile = gdn_enabled && std::getenv("LLAMA_PP_GDN_CAPTURE_PROFILE");
     pending->frontier = candidate_frontier;
+    pending->checkpoint_frontier = candidate_frontier;
+    pending->recorded_frontier = candidate_frontier;
     pending->first = first;
     pending->end = end;
     pending->source = source;
@@ -789,9 +931,41 @@ uint64_t llama_context::migrate_layers_async_begin(
     if (!backend_src || !backend_dst) {
         throw std::runtime_error("migration backend is not initialized");
     }
-    for (auto & move : pending->moves) {
-        move->copy_async(backend_src, backend_dst);
-        last_layer_migration_stats.copy_us += move->copy_us();
+    if (gdn_enabled && (gdn_target_gpu || std::getenv("LLAMA_PP_GDN_GPU_APPLY"))) {
+        pending->gdn_backend.reset(ggml_backend_dev_init(destination, nullptr));
+        if (!pending->gdn_backend) {
+            throw std::runtime_error("cannot initialize GDN target backend");
+        }
+    }
+    if (transfer_chunk_bytes) {
+        std::vector<std::pair<ggml_tensor *, ggml_tensor *>> tensors;
+        for (int32_t il = first; il < end; ++il) {
+            const auto src = mem->layer_state_tensors(il);
+            const auto dst = mem->layer_state_tensors(candidate_view, il);
+            if (src.size() != dst.size()) {
+                throw std::runtime_error("migration snapshot tensor count mismatch");
+            }
+            for (size_t i = 0; i < src.size(); ++i) {
+                tensors.emplace_back(src[i], dst[i]);
+            }
+        }
+        const int64_t snapshot_start = ggml_time_us();
+        if (runtime_candidate && runtime_candidate->layer_devices == next_devices &&
+                runtime_candidate->prepared_transfer && runtime_candidate->prepared_transfer->matches(tensors)) {
+            pending->transfer = std::move(runtime_candidate->prepared_transfer);
+            pending->transfer->capture(transfer_chunk_bytes);
+            last_layer_migration_stats.prepared_checkpoint = true;
+        } else {
+            pending->transfer = std::make_unique<llama_memory_transfer>(tensors, transfer_chunk_bytes);
+        }
+        last_layer_migration_stats.snapshot_us = ggml_time_us() - snapshot_start;
+        pending->journal_capacity = journal_capacity;
+        pending->replay_enabled = true;
+    } else {
+        for (auto & move : pending->moves) {
+            move->copy_async(backend_src, backend_dst);
+            last_layer_migration_stats.copy_us += move->copy_us();
+        }
     }
     last_layer_migration_stats.prepare_us = ggml_time_us() - prepare_start_us;
 
@@ -801,13 +975,23 @@ uint64_t llama_context::migrate_layers_async_begin(
         runtime_candidate->layers = next_layers;
         runtime_candidate->backend_buf_exp_size.assign(backend_ptrs.size(), 0);
     }
+    runtime_candidate->prepared_transfer.reset();
+    if (pending->transfer && runtime_candidate->prepared_replay &&
+            runtime_candidate->prepared_replay->replay_first == first && runtime_candidate->prepared_replay->replay_end == end) {
+        pending->replay_runtime = std::move(runtime_candidate->prepared_replay);
+        pending->replay_runtime->memory_view = candidate_view;
+        pending->replay_runtime->placement_epoch = active.placement_epoch + 1;
+        last_layer_migration_stats.prepared_replay = true;
+    }
+    runtime_candidate->prepared_replay.reset();
     runtime_candidate->memory_view = candidate_view;
     runtime_candidate->placement_epoch = active.placement_epoch + 1;
     runtime_candidate->generation = next_runtime_generation++;
     runtime_candidate->state_frontier = candidate_frontier;
-    runtime_candidate->state_ready = true;
+    runtime_candidate->state_ready = !pending->transfer;
 
     const int64_t reserve_start_us = ggml_time_us();
+    last_layer_migration_stats.reserve_calls = runtime_candidate->sched_need_reserve ? 1 : 0;
     try {
         sched_reserve(*runtime_candidate);
     } catch (...) {
@@ -821,9 +1005,51 @@ uint64_t llama_context::migrate_layers_async_begin(
     }
     last_layer_migration_stats.reserve_us = ggml_time_us() - reserve_start_us;
 
+    if (pending->transfer) {
+        const int64_t launch_start = ggml_time_us();
+        pending->transfer->start();
+        last_layer_migration_stats.transfer_launch_us = ggml_time_us() - launch_start;
+    }
+    if (gdn_enabled && runtime_candidate->prepared_source_capture) {
+        auto & prepared = *runtime_candidate->prepared_source_capture;
+        if (prepared.prepared_gdn_layer != first || prepared.layer_devices != active.layer_devices || prepared.generation != active.generation ||
+                prepared.prepared_source_view_generation != active.memory_view->generation ||
+                prepared.placement_epoch != active.placement_epoch || prepared.graph_layers_override != &active.layers) {
+            throw std::runtime_error("prepared source capture does not match the active runtime");
+        }
+        ggml_backend_sched_synchronize(active.sched.get());
+        std::swap(active.sched, prepared.sched);
+        std::swap(active.gf_res_prev, prepared.gf_res_prev);
+        std::swap(active.gf_res_reserve, prepared.gf_res_reserve);
+        std::swap(active.backend_buf_exp_size, prepared.backend_buf_exp_size);
+        LLAMA_LOG_INFO("%s: activated prepared source capture for layer %d\n", __func__, first);
+    }
+    runtime_candidate->prepared_source_capture.reset();
     const auto request_id = pending->request_id;
     migration_pending = std::move(pending);
     return request_id;
+}
+
+bool llama_context::layer_migration_transfer_ready(uint64_t request_id) {
+    if (!migration_pending || migration_pending->request_id != request_id || !runtime_candidate ||
+            !migration_pending->journal_valid) {
+        return false;
+    }
+    auto & pending = *migration_pending;
+    if (!pending.transfer) {
+        return runtime_candidate->state_ready;
+    }
+    if (const char * hold = std::getenv("LLAMA_PP_HOLD_TRANSFER_TOKENS")) {
+        const int count = std::max(0, std::atoi(hold));
+        if (pending.recorded_frontier < pending.checkpoint_frontier + uint64_t(count)) {
+            return false;
+        }
+    }
+    if (!pending.transfer->ready()) {
+        return false;
+    }
+    runtime_candidate->state_ready = pending.transfer->wait();
+    return runtime_candidate->state_ready;
 }
 
 bool llama_context::migrate_layers_async_commit(uint64_t request_id, bool fail_after_switch) {
@@ -833,6 +1059,9 @@ bool llama_context::migrate_layers_async_commit(uint64_t request_id, bool fail_a
     auto * mem = dynamic_cast<llama_memory_hybrid *>(memory.get());
     GGML_ASSERT(mem);
     auto & pending = *migration_pending;
+    if (pending.transfer && !progress_layer_migration(request_id)) {
+        return false;
+    }
 
     for (auto & move : pending.moves) {
         move->wait();
@@ -939,11 +1168,244 @@ bool llama_context::enable_layer_migration_replay(uint64_t request_id, size_t ca
     return true;
 }
 
-void llama_context::record_migration_hidden(const llama_ubatch & ubatch, const llm_graph_result & result) {
+static int llama_gdn_capture_kind(const ggml_tensor * tensor, int layer) {
+    const std::string suffix = "-" + std::to_string(layer);
+    const std::string name = tensor->name;
+    if (name == "k_conv_predelta" + suffix) return 1;
+    if (name == "v_conv_predelta" + suffix) return 2;
+    if (name == "gate" + suffix) return 3;
+    if (name == "beta_sigmoid" + suffix) return 4;
+    return 0;
+}
+
+void llama_context::record_migration_gdn_tensor(ggml_tensor * tensor) {
+    auto & pending = *migration_pending;
+    if (!pending.gdn_enabled || pending.journal.empty()) {
+        throw std::runtime_error("GDN input captured without a pending token");
+    }
+    auto & entry = pending.journal.back();
+    const int kind = llama_gdn_capture_kind(tensor, pending.first);
+    if (!kind || tensor->type != GGML_TYPE_F32 || !ggml_is_contiguous(tensor)) {
+        throw std::runtime_error("invalid GDN input tensor");
+    }
+    auto & values = kind == 1 ? entry.gdn_key : kind == 2 ? entry.gdn_value : kind == 3 ? entry.gdn_gate : entry.gdn_beta;
+    values.resize(ggml_nelements(tensor));
+    const int64_t capture_start = pending.gdn_capture_profile ? ggml_time_us() : 0;
+    ggml_backend_tensor_get(tensor, values.data(), 0, ggml_nbytes(tensor));
+    if (pending.gdn_capture_profile) {
+        last_layer_migration_stats.gdn_capture_us[kind - 1] += ggml_time_us() - capture_start;
+        ++last_layer_migration_stats.gdn_capture_calls[kind - 1];
+    }
+    if (kind == 1) {
+        entry.gdn_dim = tensor->ne[0];
+        entry.gdn_key_heads = tensor->ne[1];
+    } else if (kind == 2) {
+        entry.gdn_value_heads = tensor->ne[1];
+    }
+    last_layer_migration_stats.gdn_input_bytes += ggml_nbytes(tensor);
+}
+
+void llama_context::finish_layer_gdn_capture(pending_migration::hidden_entry & entry, bool wait) {
+    if (!entry.capture || (!wait && entry.capture->done.wait_for(std::chrono::seconds(0)) != std::future_status::ready)) {
+        return;
+    }
+    auto & capture = *entry.capture;
+    capture.done.get();
+    size_t offset = 0;
+    auto unpack = [&](std::vector<float> & dst, size_t n) {
+        if (capture.compare && (dst.size() != n || memcmp(dst.data(), capture.packed.data() + offset, n * sizeof(float)) != 0)) {
+            throw std::runtime_error("asynchronous GDN capture differs from callback capture");
+        }
+        dst.assign(capture.packed.begin() + offset, capture.packed.begin() + offset + n);
+        offset += n;
+    };
+    unpack(entry.gdn_key, capture.sizes[0]);
+    unpack(entry.gdn_value, capture.sizes[1]);
+    unpack(entry.gdn_gate, capture.sizes[2]);
+    unpack(entry.gdn_beta, capture.sizes[3]);
+    entry.gdn_conv.resize(capture.sizes[4] * sizeof(float));
+    memcpy(entry.gdn_conv.data(), capture.packed.data() + offset, entry.gdn_conv.size());
+    if (capture.compare && entry.gdn_conv != capture.expected_conv) {
+        throw std::runtime_error("asynchronous GDN convolution differs from state");
+    }
+    if (capture.compare) {
+        LLAMA_LOG_INFO("%s: asynchronous GDN inputs and convolution match at position %d\n", __func__, entry.positions[0]);
+    }
+    if (!entry.gdn_dim || entry.gdn_key.size() != entry.gdn_dim * entry.gdn_key_heads ||
+            entry.gdn_value.size() != entry.gdn_dim * entry.gdn_value_heads ||
+            entry.gdn_gate.size() != entry.gdn_value_heads || entry.gdn_beta.size() != entry.gdn_value_heads ||
+            entry.gdn_conv.size() != capture.conv_bytes) {
+        throw std::runtime_error("invalid asynchronous GDN capture");
+    }
+    entry.capture.reset();
+    entry.gdn_ready = true;
+
+}
+
+void llama_context::poll_layer_gdn_capture(pending_migration & pending) {
+    for (auto & entry : pending.journal) {
+        finish_layer_gdn_capture(entry, false);
+    }
+}
+
+void llama_context::record_migration_hidden(const llama_ubatch & ubatch, const llm_graph_result & result, bool early) {
     if (!migration_pending || !migration_pending->replay_enabled || !migration_pending->journal_valid) {
         return;
     }
     auto & pending = *migration_pending;
+    if (!early && pending.transfer && ubatch.n_tokens == 1 &&
+            pending.recorded_frontier == uint64_t(ubatch.pos[0]) + 1) {
+        if (pending.gdn_enabled) {
+            poll_layer_gdn_capture(pending);
+            auto * capture_backend = result.t_gdn_capture ? ggml_backend_sched_get_tensor_backend(active_runtime().sched.get(), result.t_gdn_capture) : nullptr;
+            const bool async_capture = std::getenv("LLAMA_PP_GDN_ASYNC_CAPTURE") && std::getenv("LLAMA_PP_GDN_PACK_COPY") &&
+                    capture_backend &&
+                    strncmp(ggml_backend_name(capture_backend), "RPC", 3) == 0;
+            if (async_capture) {
+                size_t outstanding = 0;
+                pending_migration::async_capture * oldest = nullptr;
+                for (auto & item : pending.journal) {
+                    if (item.capture) {
+                        ++outstanding;
+                        if (!oldest) oldest = item.capture.get();
+                    }
+                }
+                const size_t limit = pending.replay_work.valid() && std::getenv("LLAMA_PP_GDN_ASYNC_CHAIN") ? 3 : 4;
+                if (outstanding >= limit) {
+                    const int64_t wait_start = ggml_time_us();
+                    oldest->done.wait();
+                    ++last_layer_migration_stats.gdn_async_waits;
+                    last_layer_migration_stats.gdn_async_wait_us += ggml_time_us() - wait_start;
+                    poll_layer_gdn_capture(pending);
+                }
+                auto & entry = pending.journal.back();
+                auto * tensor = result.t_gdn_capture;
+                auto * device = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer));
+                if (device != active_runtime().layer_devices.at(pending.first)) {
+                    throw std::runtime_error("packed GDN capture is not on the source device");
+                }
+                const auto & sizes = result.gdn_capture_sizes;
+                const size_t total = sizes[0] + sizes[1] + sizes[2] + sizes[3] + sizes[4];
+                if (ggml_nelements(tensor) != int64_t(total)) {
+                    throw std::runtime_error("invalid packed GDN capture size");
+                }
+                auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get());
+                const auto tensors = hybrid->layer_state_tensors(pending.first);
+                if (tensors.size() != 2) {
+                    throw std::runtime_error("unexpected GDN migration state");
+                }
+                auto capture = std::make_unique<pending_migration::async_capture>();
+                capture->packed.resize(total);
+                std::copy(sizes.begin(), sizes.end(), capture->sizes.begin());
+                capture->conv_bytes = ggml_nbytes(tensors[0]);
+                capture->compare = std::getenv("LLAMA_PP_GDN_PACK_COMPARE") != nullptr;
+                if (capture->compare) {
+                    capture->expected_conv.resize(capture->conv_bytes);
+                    ggml_backend_tensor_get(tensors[0], capture->expected_conv.data(), 0, capture->conv_bytes);
+                }
+                entry.gdn_dim = result.gdn_capture_dim;
+                entry.gdn_key_heads = result.gdn_capture_key_heads;
+                entry.gdn_value_heads = result.gdn_capture_value_heads;
+                auto * event = ggml_backend_event_new(device);
+                if (!event) {
+                    throw std::runtime_error("RPC GDN capture event unavailable");
+                }
+                ggml_backend_tensor_get_async(capture_backend, tensor, capture->packed.data(), 0, total * sizeof(float));
+                ggml_backend_event_record(event, capture_backend);
+                try {
+                    capture->done = std::async(std::launch::async, [event]() {
+                        ggml_backend_event_synchronize(event);
+                        ggml_backend_event_free(event);
+                    });
+                } catch (...) {
+                    ggml_backend_event_synchronize(event);
+                    ggml_backend_event_free(event);
+                    throw;
+                }
+                entry.capture = std::move(capture);
+                ++last_layer_migration_stats.gdn_async_reads;
+                last_layer_migration_stats.gdn_input_bytes += (std::getenv("LLAMA_PP_GDN_PACK_COMPARE") ? sizes[4] : total) * sizeof(float);
+                progress_layer_migration(pending.request_id);
+                return;
+            }
+            auto & entry = pending.journal.back();
+            if (result.t_gdn_capture) {
+                auto * capture_device = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(result.t_gdn_capture->buffer));
+                if (capture_device != active_runtime().layer_devices.at(pending.first)) {
+                    throw std::runtime_error("packed GDN capture is not on the source device");
+                }
+                const auto & sizes = result.gdn_capture_sizes;
+                const size_t total = sizes[0] + sizes[1] + sizes[2] + sizes[3] + sizes[4];
+                if (ggml_nelements(result.t_gdn_capture) != int64_t(total)) {
+                    throw std::runtime_error("invalid packed GDN capture size");
+                }
+                std::vector<float> packed(total);
+                ggml_backend_tensor_get(result.t_gdn_capture, packed.data(), 0, total * sizeof(float));
+                size_t offset = 0;
+                auto unpack = [&](std::vector<float> & dst, size_t n) {
+                    std::vector<float> values(packed.begin() + offset, packed.begin() + offset + n);
+                    offset += n;
+                    if (std::getenv("LLAMA_PP_GDN_PACK_COMPARE") &&
+                            (dst.size() != values.size() || memcmp(dst.data(), values.data(), n * sizeof(float)) != 0)) {
+                        throw std::runtime_error("packed GDN capture differs from callback capture");
+                    }
+                    dst = std::move(values);
+                };
+                unpack(entry.gdn_key, sizes[0]);
+                unpack(entry.gdn_value, sizes[1]);
+                unpack(entry.gdn_gate, sizes[2]);
+                unpack(entry.gdn_beta, sizes[3]);
+                entry.gdn_dim = result.gdn_capture_dim;
+                entry.gdn_key_heads = result.gdn_capture_key_heads;
+                entry.gdn_value_heads = result.gdn_capture_value_heads;
+                entry.gdn_conv.resize(sizes[4] * sizeof(float));
+                memcpy(entry.gdn_conv.data(), packed.data() + offset, entry.gdn_conv.size());
+                last_layer_migration_stats.gdn_input_bytes += (std::getenv("LLAMA_PP_GDN_PACK_COMPARE") ? sizes[4] : total) * sizeof(float);
+            }
+            if (!entry.gdn_dim || entry.gdn_key.size() != entry.gdn_dim * entry.gdn_key_heads ||
+                    entry.gdn_value.size() != entry.gdn_dim * entry.gdn_value_heads ||
+                    entry.gdn_gate.size() != entry.gdn_value_heads || entry.gdn_beta.size() != entry.gdn_value_heads) {
+                throw std::runtime_error("incomplete GDN migration inputs");
+            }
+            auto * hybrid = dynamic_cast<llama_memory_hybrid *>(memory.get());
+            const auto tensors = hybrid->layer_state_tensors(pending.first);
+            if (tensors.size() != 2) {
+                throw std::runtime_error("unexpected GDN migration state");
+            }
+            if (!result.t_gdn_capture || std::getenv("LLAMA_PP_GDN_PACK_COMPARE")) {
+                std::vector<uint8_t> conv(ggml_nbytes(tensors[0]));
+                const int64_t capture_start = pending.gdn_capture_profile ? ggml_time_us() : 0;
+                ggml_backend_tensor_get(tensors[0], conv.data(), 0, conv.size());
+                if (pending.gdn_capture_profile) {
+                    last_layer_migration_stats.gdn_conv_capture_us += ggml_time_us() - capture_start;
+                    ++last_layer_migration_stats.gdn_conv_capture_calls;
+                }
+                if (result.t_gdn_capture && entry.gdn_conv != conv) {
+                    throw std::runtime_error("packed GDN convolution differs from state");
+                }
+                if (result.t_gdn_capture) {
+                    LLAMA_LOG_INFO("%s: packed GDN inputs and convolution match at position %d\n", __func__, ubatch.pos[0]);
+                }
+                if (!result.t_gdn_capture) {
+                    entry.gdn_conv = std::move(conv);
+                    last_layer_migration_stats.gdn_input_bytes += entry.gdn_conv.size();
+                }
+            }
+            if (entry.gdn_conv.size() != ggml_nbytes(tensors[0])) {
+                throw std::runtime_error("invalid packed GDN convolution size");
+            }
+            entry.gdn_ready = true;
+            progress_layer_migration(pending.request_id);
+        }
+        return;
+    }
+    if (pending.transfer && !pending.transfer->ready()) {
+        last_layer_migration_stats.foreground_tokens_during_transfer += ubatch.n_tokens;
+    }
+    if (pending.replay_work.valid() &&
+            pending.replay_work.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+        last_layer_migration_stats.foreground_tokens_during_replay += ubatch.n_tokens;
+    }
     const auto invalidate = [&]() {
         pending.journal_valid = false;
         runtime_candidate->state_ready = false;
@@ -952,13 +1414,13 @@ void llama_context::record_migration_hidden(const llama_ubatch & ubatch, const l
     if (active_runtime().memory_view->generation != pending.source_view_generation ||
             !dynamic_cast<llama_memory_hybrid *>(memory.get())->is_append_only() ||
             ubatch.n_tokens != 1 ||
-            ubatch.n_tokens > pending.journal_capacity - pending.journal.size()) {
+            pending.journal.size() + pending.inflight_tokens + ubatch.n_tokens > pending.journal_capacity) {
         invalidate();
         return;
     }
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
         if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != 0 ||
-                uint64_t(ubatch.pos[i]) != pending.frontier + pending.journal.size() + i) {
+                uint64_t(ubatch.pos[i]) != (pending.transfer ? pending.recorded_frontier : pending.frontier + pending.journal.size()) + i) {
             invalidate();
             return;
         }
@@ -969,7 +1431,9 @@ void llama_context::record_migration_hidden(const llama_ubatch & ubatch, const l
         invalidate();
         return;
     }
-    ggml_backend_sched_synchronize(active_runtime().sched.get());
+    if (!early) {
+        ggml_backend_sched_synchronize(active_runtime().sched.get());
+    }
     for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
         pending_migration::hidden_entry entry;
         entry.hidden.resize(model.hparams.n_embd);
@@ -982,11 +1446,678 @@ void llama_context::record_migration_hidden(const llama_ubatch & ubatch, const l
         const size_t bytes = entry.hidden.size() * sizeof(float);
         ggml_backend_tensor_get(tensor, entry.hidden.data(), i * bytes, bytes);
         pending.journal.push_back(std::move(entry));
+        if (pending.transfer) {
+            ++pending.recorded_frontier;
+        }
         last_layer_migration_stats.journal_bytes += bytes;
         last_layer_migration_stats.journal_peak_bytes = std::max(last_layer_migration_stats.journal_peak_bytes,
-                pending.journal.size() * (bytes + model.hparams.n_pos_per_embd() * sizeof(llama_pos) + sizeof(llama_token)));
+                (pending.journal.size() + pending.inflight_tokens) * (bytes + model.hparams.n_pos_per_embd() * sizeof(llama_pos) + sizeof(llama_token)));
     }
     last_layer_migration_stats.journal_us += ggml_time_us() - start;
+    if (early) {
+        last_layer_migration_stats.early_capture_tokens += ubatch.n_tokens;
+    }
+    if (pending.transfer && !pending.gdn_enabled) {
+        progress_layer_migration(pending.request_id);
+    }
+}
+
+std::unique_ptr<llama_context::placement_runtime> llama_context::create_layer_replay_runtime(
+        const placement_runtime & candidate, int32_t first, int32_t end, bool isolate_backends) {
+    auto runtime = std::make_unique<placement_runtime>();
+    runtime->layer_devices = candidate.layer_devices;
+    runtime->layers = candidate.layers;
+    runtime->memory_view = candidate.memory_view;
+    runtime->placement_epoch = candidate.placement_epoch;
+    runtime->backend_buf_exp_size.assign(backend_ptrs.size(), 0);
+    const size_t max_nodes = graph_max_nodes(1);
+    runtime->gf_res_prev.reset(new llm_graph_result(max_nodes));
+    auto replay_ptrs = backend_ptrs;
+    auto replay_buft = backend_buft;
+    if (isolate_backends) {
+        replay_ptrs.clear();
+        replay_buft.clear();
+        for (auto * backend : backend_ptrs) {
+            auto * device = ggml_backend_get_device(backend);
+            auto * isolated = ggml_backend_dev_init(device, nullptr);
+            if (!isolated) {
+                throw std::runtime_error("cannot initialize isolated replay backend");
+            }
+            runtime->replay_backends.emplace_back(isolated);
+            replay_ptrs.push_back(isolated);
+            replay_buft.push_back(ggml_backend_get_default_buffer_type(isolated));
+            if (ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                runtime->replay_cpu = isolated;
+            }
+            auto * reg = ggml_backend_dev_backend_reg(device);
+            auto set_threads = (ggml_backend_set_n_threads_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_set_n_threads");
+            if (set_threads) {
+                set_threads(isolated, cparams.n_threads);
+            }
+        }
+    }
+    runtime->sched.reset(ggml_backend_sched_new(replay_ptrs.data(), replay_buft.data(),
+            replay_ptrs.size(), max_nodes, false, cparams.op_offload));
+    runtime->replay_first = first;
+    runtime->replay_end = end;
+    return runtime;
+}
+
+void llama_context::prepare_layer_replay(pending_migration & pending) {
+    if (!pending.replay_runtime) {
+        pending.replay_runtime = create_layer_replay_runtime(*runtime_candidate, pending.first, pending.end, bool(pending.transfer));
+        pending.replay_runtime->memory_view = pending.candidate_view;
+    }
+}
+
+llama_context::pending_migration::replay_result llama_context::run_layer_replay(
+        pending_migration & pending, std::vector<pending_migration::hidden_entry> & entries, int32_t fail_after_tokens) {
+    auto * mem = dynamic_cast<llama_memory_hybrid *>(memory.get());
+    pending_migration::replay_result result;
+    const int64_t start = ggml_time_us();
+    const char * one_fence_env = std::getenv("LLAMA_PP_REPLAY_ONE_FENCE");
+    const bool one_fence = one_fence_env && strcmp(one_fence_env, "1") == 0;
+    if (one_fence && !pending.replay_runtime->replay_backends.empty()) {
+        for (int32_t il = pending.first; il < pending.end; ++il) {
+            for (auto * tensor : mem->layer_state_tensors(pending.candidate_view, il)) {
+                if (ggml_backend_buft_get_device(ggml_backend_buffer_get_type(tensor->buffer)) != pending.destination) {
+                    throw std::invalid_argument("one replay fence requires state on the destination device");
+                }
+            }
+        }
+    }
+    int32_t completed = 0;
+    for (auto & entry : entries) {
+        const int64_t step_start = ggml_time_us();
+        int32_t n_seq_id = 1;
+        llama_seq_id seq_id = 0;
+        llama_seq_id * seq_ids = &seq_id;
+        int8_t output = 1;
+        llama_batch batch = {1, entry.has_token ? &entry.token : nullptr, entry.hidden.data(), entry.positions.data(), &n_seq_id, &seq_ids, &output};
+        llama_batch_allocr replay_balloc(model.hparams.n_pos_per_embd());
+        if (!replay_balloc.init(batch, model.vocab, nullptr, model.hparams.n_embd, 1, false)) {
+            throw std::runtime_error("invalid replay batch");
+        }
+        auto mctx = mem->init_batch(pending.candidate_view, replay_balloc, 1, false);
+        if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS || fail_after_tokens == 0) {
+            throw std::runtime_error("replay preparation failed");
+        }
+        if (pending.replay_runtime->replay_backends.empty()) {
+            n_outputs = 1;
+        }
+        ggml_status status;
+        if (!process_ubatch(*pending.replay_runtime, mctx->get_ubatch(), LLM_GRAPH_TYPE_DEFAULT, mctx.get(), status)) {
+            throw std::runtime_error("replay computation failed");
+        }
+        ggml_backend_sched_synchronize(pending.replay_runtime->sched.get());
+        if (!pending.replay_runtime->replay_backends.empty()) {
+            if (one_fence) {
+                // All moved state is on one device. One readback fences its replay graph.
+                const auto tensors = mem->layer_state_tensors(pending.candidate_view, pending.end - 1);
+                GGML_ASSERT(!tensors.empty());
+                uint8_t fence;
+                ggml_backend_tensor_get(tensors.back(), &fence, 0, 1);
+                ++result.fences;
+            } else {
+                for (int32_t il = pending.first; il < pending.end; ++il) {
+                    for (auto * tensor : mem->layer_state_tensors(pending.candidate_view, il)) {
+                        uint8_t fence;
+                        ggml_backend_tensor_get(tensor, &fence, 0, 1);
+                        ++result.fences;
+                    }
+                }
+            }
+        }
+        size_t compute_bytes = 0;
+        if (pending.replay_runtime->replay_backends.empty()) {
+            for (auto * backend : backend_ptrs) {
+                compute_bytes += ggml_backend_sched_get_buffer_size(pending.replay_runtime->sched.get(), backend);
+            }
+        } else {
+            for (const auto & backend : pending.replay_runtime->replay_backends) {
+                compute_bytes += ggml_backend_sched_get_buffer_size(pending.replay_runtime->sched.get(), backend.get());
+            }
+        }
+        result.compute_bytes = std::max(result.compute_bytes, compute_bytes);
+        ++result.tokens;
+        if (result.steps.size() < 1024) {
+            result.steps.push_back(ggml_time_us() - step_start);
+        }
+        if (++completed == fail_after_tokens) {
+            throw std::runtime_error("injected failure after replay computation");
+        }
+    }
+    result.frontier = pending.candidate_view->frontier;
+    result.elapsed_us = ggml_time_us() - start;
+    return result;
+}
+
+void llama_context::publish_layer_replay(pending_migration & pending, const pending_migration::replay_result & result) {
+    pending.frontier = result.frontier;
+    runtime_candidate->state_frontier = result.frontier;
+    last_layer_migration_stats.replay_compute_bytes = std::max(last_layer_migration_stats.replay_compute_bytes, result.compute_bytes);
+    last_layer_migration_stats.replay_tokens += result.tokens;
+    last_layer_migration_stats.replay_fences += result.fences;
+    last_layer_migration_stats.replay_layer_tokens += result.tokens * (pending.end - pending.first);
+    last_layer_migration_stats.replay_us += result.elapsed_us;
+    if (pending.gdn_enabled) {
+        last_layer_migration_stats.gdn_apply_us += result.elapsed_us;
+        last_layer_migration_stats.gdn_target_bytes += result.gdn_target_bytes;
+        last_layer_migration_stats.gdn_build_us += result.gdn_build_us;
+        last_layer_migration_stats.gdn_build_device_bytes += result.gdn_build_device_bytes;
+        last_layer_migration_stats.gdn_operator_bytes = std::max(last_layer_migration_stats.gdn_operator_bytes, result.gdn_operator_bytes);
+        last_layer_migration_stats.gdn_chained_batches += result.gdn_chained;
+    }
+    for (auto step : result.steps) {
+        if (last_layer_migration_stats.replay_step_us.size() < 1024) {
+            last_layer_migration_stats.replay_step_us.push_back(step);
+        }
+    }
+}
+
+llama_context::pending_migration::gdn_build_result llama_context::build_layer_gdn_gpu(
+        ggml_backend_dev_t destination, std::unique_ptr<pending_migration::gpu_transition> transition,
+        std::vector<pending_migration::hidden_entry> entries) {
+    const int64_t start = ggml_time_us();
+    const auto & first = entries.front();
+    const size_t d = first.gdn_dim, kh = first.gdn_key_heads, vh = first.gdn_value_heads, n = entries.size();
+    const auto device_type = ggml_backend_dev_type(destination);
+    if (device_type != GGML_BACKEND_DEVICE_TYPE_GPU && device_type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+        throw std::runtime_error("GDN GPU composition requires a GPU destination");
+    }
+    std::vector<float> keys, values, gates, betas;
+    for (const auto & entry : entries) {
+        if (entry.gdn_dim != d || entry.gdn_key_heads != kh || entry.gdn_value_heads != vh ||
+                entry.gdn_key.size() != d * kh || entry.gdn_value.size() != d * vh ||
+                entry.gdn_gate.size() != vh || entry.gdn_beta.size() != vh) {
+            throw std::runtime_error("GDN input shape changed during GPU composition");
+        }
+        keys.insert(keys.end(), entry.gdn_key.begin(), entry.gdn_key.end());
+        values.insert(values.end(), entry.gdn_value.begin(), entry.gdn_value.end());
+        gates.insert(gates.end(), entry.gdn_gate.begin(), entry.gdn_gate.end());
+        betas.insert(betas.end(), entry.gdn_beta.begin(), entry.gdn_beta.end());
+    }
+    size_t device_bytes = 0;
+    if (!transition) {
+        transition = std::make_unique<pending_migration::gpu_transition>();
+        transition->dim = d;
+        transition->key_heads = kh;
+        transition->value_heads = vh;
+        transition->backend.reset(ggml_backend_dev_init(destination, nullptr));
+        ggml_init_params params = {ggml_tensor_overhead() * 6, nullptr, true};
+        transition->ctx.reset(ggml_init(params));
+        if (!transition->backend || !transition->ctx) {
+            throw std::runtime_error("cannot initialize resident GDN operator");
+        }
+        transition->transform = ggml_new_tensor_4d(transition->ctx.get(), GGML_TYPE_F32, d, d, vh, 1);
+        transition->zero_state = ggml_new_tensor_4d(transition->ctx.get(), GGML_TYPE_F32, d, d, vh, 1);
+        if (std::getenv("LLAMA_PP_GDN_GPU_REUSE")) {
+            transition->identity_template = ggml_new_tensor_4d(transition->ctx.get(), GGML_TYPE_F32, d, d, vh, 1);
+            transition->zero_template = ggml_new_tensor_4d(transition->ctx.get(), GGML_TYPE_F32, d, d, vh, 1);
+        }
+        transition->buffer.reset(ggml_backend_alloc_ctx_tensors(transition->ctx.get(), transition->backend.get()));
+        if (!transition->buffer) {
+            throw std::runtime_error("cannot allocate resident GDN operator");
+        }
+        std::vector<float> identity(d * d * vh, 0.0f), zero(d * d * vh, 0.0f);
+        for (size_t h = 0; h < vh; ++h) for (size_t i = 0; i < d; ++i) identity[(h * d + i) * d + i] = 1.0f;
+        ggml_backend_tensor_set(transition->transform, identity.data(), 0, ggml_nbytes(transition->transform));
+        ggml_backend_tensor_set(transition->zero_state, zero.data(), 0, ggml_nbytes(transition->zero_state));
+        device_bytes += ggml_nbytes(transition->transform) + ggml_nbytes(transition->zero_state);
+        if (transition->identity_template) {
+            ggml_backend_tensor_set(transition->identity_template, identity.data(), 0, ggml_nbytes(transition->identity_template));
+            ggml_backend_tensor_set(transition->zero_template, zero.data(), 0, ggml_nbytes(transition->zero_template));
+            device_bytes += ggml_nbytes(transition->identity_template) + ggml_nbytes(transition->zero_template);
+        }
+    } else if (transition->dim != d || transition->key_heads != kh || transition->value_heads != vh) {
+        throw std::runtime_error("resident GDN operator shape changed");
+    }
+    ggml_init_params params = {ggml_tensor_overhead() * 28 + ggml_graph_overhead_custom(64, false), nullptr, true};
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) throw std::runtime_error("cannot create resident GDN graph");
+    auto * key = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, d, kh, n, 1);
+    auto * value = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, d, vh, n, 1);
+    auto * value_zero = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, d, vh, n, 1);
+    auto * gate = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 1, vh, n, 1);
+    auto * beta = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 1, vh, n, 1);
+    auto * a = ggml_gated_delta_net(ctx.get(), key, key, value_zero, gate, beta, transition->transform, 1);
+    auto * u = ggml_gated_delta_net(ctx.get(), key, key, value, gate, beta, transition->zero_state, 1);
+    if (!ggml_backend_dev_supports_op(destination, a) || !ggml_backend_dev_supports_op(destination, u)) {
+        throw std::runtime_error("resident GDN composition is unsupported on destination");
+    }
+    const size_t offset = n * d * vh * sizeof(float);
+    const size_t nb1 = d * sizeof(float), nb2 = d * nb1, nb3 = vh * nb2;
+    auto * a_state = ggml_view_4d(ctx.get(), a, d, d, vh, 1, nb1, nb2, nb3, offset);
+    auto * u_state = ggml_view_4d(ctx.get(), u, d, d, vh, 1, nb1, nb2, nb3, offset);
+    auto * store_a = ggml_cpy(ctx.get(), a_state, transition->transform);
+    auto * store_u = ggml_cpy(ctx.get(), u_state, transition->zero_state);
+    auto * graph = ggml_new_graph_custom(ctx.get(), 64, false);
+    ggml_build_forward_expand(graph, store_a);
+    ggml_build_forward_expand(graph, store_u);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), transition->backend.get()));
+    if (!buffer) throw std::runtime_error("cannot allocate resident GDN graph");
+    std::vector<float> zero_values(values.size(), 0.0f);
+    ggml_backend_tensor_set(key, keys.data(), 0, ggml_nbytes(key));
+    ggml_backend_tensor_set(value, values.data(), 0, ggml_nbytes(value));
+    ggml_backend_tensor_set(value_zero, zero_values.data(), 0, ggml_nbytes(value_zero));
+    ggml_backend_tensor_set(gate, gates.data(), 0, ggml_nbytes(gate));
+    ggml_backend_tensor_set(beta, betas.data(), 0, ggml_nbytes(beta));
+    device_bytes += ggml_nbytes(key) + ggml_nbytes(value) + ggml_nbytes(value_zero) + ggml_nbytes(gate) + ggml_nbytes(beta);
+    if (ggml_backend_graph_compute(transition->backend.get(), graph) != GGML_STATUS_SUCCESS) {
+        throw std::runtime_error("resident GDN composition failed");
+    }
+    transition->tokens += n;
+    pending_migration::gdn_build_result result;
+    result.gpu = std::move(transition);
+    result.entries = std::move(entries);
+    result.device_bytes = device_bytes;
+    result.elapsed_us = ggml_time_us() - start;
+    return result;
+}
+
+llama_context::pending_migration::replay_result llama_context::apply_layer_gdn_gpu(
+        pending_migration & pending, std::unique_ptr<pending_migration::gpu_transition> transition,
+        std::vector<pending_migration::hidden_entry> entries) {
+    const int64_t start = ggml_time_us();
+    auto * mem = dynamic_cast<llama_memory_hybrid *>(memory.get());
+    const auto tensors = mem->layer_state_tensors(pending.candidate_view, pending.first);
+    const size_t dim = transition->dim, heads = transition->value_heads;
+    if (tensors.size() != 2 || entries.empty() || tensors[1]->type != GGML_TYPE_F32 ||
+            ggml_nelements(tensors[1]) != int64_t(dim * dim * heads) || entries.back().gdn_conv.size() != ggml_nbytes(tensors[0])) {
+        throw std::runtime_error("invalid resident GDN candidate state");
+    }
+    ggml_backend_tensor_set(tensors[0], entries.back().gdn_conv.data(), 0, entries.back().gdn_conv.size());
+    ggml_init_params params = {ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(32, false), nullptr, true};
+    ggml_context_ptr ctx(ggml_init(params));
+    if (!ctx) throw std::runtime_error("cannot create resident GDN apply graph");
+    auto * state = ggml_view_3d(ctx.get(), tensors[1], dim, dim, heads, dim * sizeof(float), dim * dim * sizeof(float), 0);
+    auto * transform = ggml_view_3d(ctx.get(), transition->transform, dim, dim, heads, dim * sizeof(float), dim * dim * sizeof(float), 0);
+    auto * zero_state = ggml_view_3d(ctx.get(), transition->zero_state, dim, dim, heads, dim * sizeof(float), dim * dim * sizeof(float), 0);
+    auto * transposed = ggml_cont(ctx.get(), ggml_transpose(ctx.get(), transform));
+    auto * product = ggml_mul_mat(ctx.get(), transposed, state);
+    ggml_mul_mat_set_prec(product, GGML_PREC_F32);
+    auto * store = ggml_cpy(ctx.get(), ggml_add(ctx.get(), product, zero_state), state);
+    auto * graph = ggml_new_graph_custom(ctx.get(), 32, false);
+    ggml_build_forward_expand(graph, store);
+    if (transition->identity_template) {
+        ggml_build_forward_expand(graph, ggml_cpy(ctx.get(), transition->identity_template, transition->transform));
+        ggml_build_forward_expand(graph, ggml_cpy(ctx.get(), transition->zero_template, transition->zero_state));
+    }
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), transition->backend.get()));
+    if (!buffer) throw std::runtime_error("cannot allocate resident GDN apply graph");
+    if (ggml_backend_graph_compute(transition->backend.get(), graph) != GGML_STATUS_SUCCESS) {
+        throw std::runtime_error("resident GDN apply failed");
+    }
+    uint8_t fence;
+    ggml_backend_tensor_get(tensors[1], &fence, 0, 1);
+    for (auto & entry : entries) {
+        int32_t n_seq_id = 1;
+        llama_seq_id seq_id = 0;
+        llama_seq_id * seq_ids = &seq_id;
+        int8_t output = 1;
+        llama_batch batch = {1, entry.has_token ? &entry.token : nullptr, entry.hidden.data(), entry.positions.data(), &n_seq_id, &seq_ids, &output};
+        llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
+        if (!balloc.init(batch, model.vocab, nullptr, model.hparams.n_embd, 1, false)) throw std::runtime_error("invalid GDN metadata batch");
+        auto mctx = mem->init_batch(pending.candidate_view, balloc, 1, false);
+        if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS || !mctx->apply()) throw std::runtime_error("GDN metadata update failed");
+    }
+    pending_migration::replay_result result;
+    result.frontier = pending.candidate_view->frontier;
+    result.tokens = entries.size();
+    result.fences = 1;
+    result.compute_bytes = (transition->identity_template ? 4 : 2) * dim * dim * heads * sizeof(float);
+    result.gdn_target_bytes = entries.back().gdn_conv.size() + 1;
+    result.elapsed_us = ggml_time_us() - start;
+    if (transition->identity_template) {
+        transition->tokens = 0;
+        result.reusable_gpu = std::move(transition);
+    }
+    return result;
+}
+
+llama_context::pending_migration::replay_result llama_context::apply_layer_gdn(
+        pending_migration & pending, std::unique_ptr<llama_gdn_transition> transition,
+        std::vector<pending_migration::hidden_entry> entries) {
+    const int64_t start = ggml_time_us();
+    auto * mem = dynamic_cast<llama_memory_hybrid *>(memory.get());
+    const auto tensors = mem->layer_state_tensors(pending.candidate_view, pending.first);
+    if (tensors.size() != 2 || tensors[1]->type != GGML_TYPE_F32 || entries.empty()) {
+        throw std::runtime_error("invalid GDN candidate state");
+    }
+    const size_t dim = transition->head_dim();
+    const size_t heads = transition->n_heads();
+    if (ggml_nelements(tensors[1]) != int64_t(dim * dim * heads) ||
+            entries.back().gdn_conv.size() != ggml_nbytes(tensors[0])) {
+        throw std::runtime_error("GDN candidate state size changed");
+    }
+    ggml_backend_tensor_set(tensors[0], entries.back().gdn_conv.data(), 0, entries.back().gdn_conv.size());
+    if (pending.gdn_backend) {
+        ggml_init_params params = {ggml_tensor_overhead() * 16 + ggml_graph_overhead_custom(32, false), nullptr, true};
+        ggml_context_ptr ctx(ggml_init(params));
+        if (!ctx) {
+            throw std::runtime_error("cannot create GDN apply graph");
+        }
+        auto * transform = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, dim, dim, heads);
+        auto * zero_state = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, dim, dim, heads);
+        auto * state = ggml_view_3d(ctx.get(), tensors[1], dim, dim, heads,
+                dim * sizeof(float), dim * dim * sizeof(float), 0);
+        auto * transposed = ggml_cont(ctx.get(), ggml_transpose(ctx.get(), transform));
+        auto * product = ggml_mul_mat(ctx.get(), transposed, state);
+        ggml_mul_mat_set_prec(product, GGML_PREC_F32);
+        auto * output = ggml_add(ctx.get(), product, zero_state);
+        auto * store = ggml_cpy(ctx.get(), output, state);
+        auto * graph = ggml_new_graph_custom(ctx.get(), 32, false);
+        ggml_build_forward_expand(graph, store);
+        ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), pending.gdn_backend.get()));
+        if (!buffer) {
+            throw std::runtime_error("cannot allocate GDN apply graph");
+        }
+        ggml_backend_tensor_set(transform, transition->transform_data(), 0, ggml_nbytes(transform));
+        ggml_backend_tensor_set(zero_state, transition->zero_state_data(), 0, ggml_nbytes(zero_state));
+        if (ggml_backend_graph_compute(pending.gdn_backend.get(), graph) != GGML_STATUS_SUCCESS) {
+            throw std::runtime_error("GDN target graph failed");
+        }
+        uint8_t fence;
+        ggml_backend_tensor_get(tensors[1], &fence, 0, 1);
+    } else {
+        std::vector<float> state(ggml_nelements(tensors[1]));
+        ggml_backend_tensor_get(tensors[1], state.data(), 0, ggml_nbytes(tensors[1]));
+        const auto assembled = transition->apply(state.data());
+        ggml_backend_tensor_set(tensors[1], assembled.data(), 0, ggml_nbytes(tensors[1]));
+        uint8_t fence;
+        ggml_backend_tensor_get(tensors[1], &fence, 0, 1);
+    }
+    for (auto & entry : entries) {
+        int32_t n_seq_id = 1;
+        llama_seq_id seq_id = 0;
+        llama_seq_id * seq_ids = &seq_id;
+        int8_t output = 1;
+        llama_batch batch = {1, entry.has_token ? &entry.token : nullptr, entry.hidden.data(), entry.positions.data(), &n_seq_id, &seq_ids, &output};
+        llama_batch_allocr balloc(model.hparams.n_pos_per_embd());
+        if (!balloc.init(batch, model.vocab, nullptr, model.hparams.n_embd, 1, false)) {
+            throw std::runtime_error("invalid GDN metadata batch");
+        }
+        auto mctx = mem->init_batch(pending.candidate_view, balloc, 1, false);
+        if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS || !mctx->apply()) {
+            throw std::runtime_error("GDN metadata update failed");
+        }
+    }
+    pending_migration::replay_result result;
+    result.frontier = pending.candidate_view->frontier;
+    result.tokens = entries.size();
+    result.fences = 1;
+    result.compute_bytes = transition->size_bytes();
+    result.gdn_target_bytes = 2 * ggml_nbytes(tensors[1]) + entries.back().gdn_conv.size() + 1;
+    result.elapsed_us = ggml_time_us() - start;
+    return result;
+}
+
+bool llama_context::progress_layer_gdn(pending_migration & pending) {
+    poll_layer_gdn_capture(pending);
+    if (pending.replay_work.valid()) {
+        if (pending.replay_work.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            return false;
+        }
+        auto result = pending.replay_work.get();
+        publish_layer_replay(pending, result);
+        pending.gdn_gpu_transition = std::move(result.reusable_gpu);
+        pending.inflight_tokens = 0;
+    }
+    if (pending.gdn_build_work.valid()) {
+        if (pending.gdn_build_work.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            return false;
+        }
+        auto result = pending.gdn_build_work.get();
+        pending.gdn_transition = std::move(result.transition);
+        pending.gdn_gpu_transition = std::move(result.gpu);
+        const size_t operator_bytes = pending.gdn_gpu_transition ?
+                2 * pending.gdn_gpu_transition->dim * pending.gdn_gpu_transition->dim * pending.gdn_gpu_transition->value_heads * sizeof(float) :
+                pending.gdn_transition->size_bytes();
+        last_layer_migration_stats.gdn_operator_bytes = std::max(last_layer_migration_stats.gdn_operator_bytes,
+                operator_bytes);
+        last_layer_migration_stats.gdn_build_us += result.elapsed_us;
+        last_layer_migration_stats.gdn_build_device_bytes += result.device_bytes;
+        for (auto & entry : result.entries) {
+            pending.gdn_entries.push_back(std::move(entry));
+        }
+    }
+    const bool transfer_ready = layer_migration_transfer_ready(pending.request_id);
+    const bool batch_held_tokens = std::getenv("LLAMA_PP_HOLD_TRANSFER_TOKENS") != nullptr;
+    if (pending.gdn_gpu_transition && !pending.gdn_entries.empty() && transfer_ready && (!batch_held_tokens || pending.journal.empty())) {
+        auto transition = std::move(pending.gdn_gpu_transition);
+        auto entries = std::move(pending.gdn_entries);
+        pending.gdn_entries.clear();
+        ++last_layer_migration_stats.replay_batches;
+        pending.replay_work = std::async(std::launch::async,
+                [this, &pending, transition = std::move(transition), entries = std::move(entries)]() mutable {
+            return apply_layer_gdn_gpu(pending, std::move(transition), std::move(entries));
+        });
+        return false;
+    }
+    if (pending.gdn_transition && transfer_ready && (!batch_held_tokens || pending.journal.empty())) {
+        auto transition = std::move(pending.gdn_transition);
+        auto entries = std::move(pending.gdn_entries);
+        pending.gdn_entries.clear();
+        ++last_layer_migration_stats.replay_batches;
+        pending.replay_work = std::async(std::launch::async,
+                [this, &pending, transition = std::move(transition), entries = std::move(entries)]() mutable {
+            return apply_layer_gdn(pending, std::move(transition), std::move(entries));
+        });
+        return false;
+    }
+    if (!pending.journal.empty()) {
+        const bool async_chain = std::getenv("LLAMA_PP_GDN_ASYNC_CHAIN") &&
+                std::getenv("LLAMA_PP_GDN_GPU_RESIDENT") && std::getenv("LLAMA_PP_GDN_GPU_CHAIN") &&
+                transfer_ready && !batch_held_tokens && pending.gdn_entries.empty();
+        size_t ready = 0;
+        while (ready < pending.journal.size() && pending.journal[ready].gdn_ready) {
+            ++ready;
+        }
+        if (async_chain && ready < pending.journal.size() && pending.journal[ready].capture) {
+            ++last_layer_migration_stats.gdn_async_chained;
+            ++ready;
+        }
+        if (!ready) {
+            return false;
+        }
+        std::vector<pending_migration::hidden_entry> entries;
+        entries.reserve(ready);
+        for (size_t i = 0; i < ready; ++i) {
+            entries.push_back(std::move(pending.journal[i]));
+        }
+        pending.journal.erase(pending.journal.begin(), pending.journal.begin() + ready);
+        pending.inflight_tokens += entries.size();
+        if (std::getenv("LLAMA_PP_GDN_GPU_RESIDENT")) {
+            if (!std::getenv("LLAMA_PP_GDN_GPU_BUILD") || !pending.gdn_backend) {
+                throw std::runtime_error("resident GDN requires GPU build and apply");
+            }
+            auto transition = std::move(pending.gdn_gpu_transition);
+            const auto destination = pending.destination;
+            if (std::getenv("LLAMA_PP_GDN_GPU_CHAIN") && transfer_ready && pending.gdn_entries.empty()) {
+                ++last_layer_migration_stats.replay_batches;
+                pending.replay_work = std::async(std::launch::async,
+                        [this, &pending, destination, transition = std::move(transition), entries = std::move(entries)]() mutable {
+                    for (auto & entry : entries) {
+                        finish_layer_gdn_capture(entry, true);
+                    }
+                    auto build = build_layer_gdn_gpu(destination, std::move(transition), std::move(entries));
+                    const size_t operator_bytes = 2 * build.gpu->dim * build.gpu->dim * build.gpu->value_heads * sizeof(float);
+                    auto result = apply_layer_gdn_gpu(pending, std::move(build.gpu), std::move(build.entries));
+                    result.gdn_build_us = build.elapsed_us;
+                    result.gdn_build_device_bytes = build.device_bytes;
+                    result.gdn_operator_bytes = operator_bytes;
+                    result.gdn_chained = true;
+                    return result;
+                });
+                return false;
+            }
+            pending.gdn_build_work = std::async(std::launch::async,
+                    [this, destination, transition = std::move(transition), entries = std::move(entries)]() mutable {
+                return build_layer_gdn_gpu(destination, std::move(transition), std::move(entries));
+            });
+            return false;
+        }
+        auto transition = std::move(pending.gdn_transition);
+        const bool gpu_build = std::getenv("LLAMA_PP_GDN_GPU_BUILD") != nullptr;
+        const auto destination = pending.destination;
+        pending.gdn_build_work = std::async(std::launch::async,
+                [transition = std::move(transition), entries = std::move(entries), gpu_build, destination]() mutable {
+            const int64_t start = ggml_time_us();
+            size_t device_bytes = 0;
+            if (!transition) {
+                const auto & first = entries.front();
+                transition = std::make_unique<llama_gdn_transition>(first.gdn_dim, first.gdn_value_heads, first.gdn_key_heads);
+            }
+            if (gpu_build) {
+                const auto device_type = ggml_backend_dev_type(destination);
+                if (device_type != GGML_BACKEND_DEVICE_TYPE_GPU && device_type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                    throw std::runtime_error("GDN GPU composition requires a GPU destination");
+                }
+                const auto & first = entries.front();
+                const size_t d = first.gdn_dim, kh = first.gdn_key_heads, vh = first.gdn_value_heads, n = entries.size();
+                std::vector<float> keys, values, gates, betas;
+                keys.reserve(n * d * kh);
+                values.reserve(n * d * vh);
+                gates.reserve(n * vh);
+                betas.reserve(n * vh);
+                for (const auto & entry : entries) {
+                    if (entry.gdn_dim != d || entry.gdn_key_heads != kh || entry.gdn_value_heads != vh ||
+                            entry.gdn_key.size() != d * kh || entry.gdn_value.size() != d * vh ||
+                            entry.gdn_gate.size() != vh || entry.gdn_beta.size() != vh) {
+                        throw std::runtime_error("GDN input shape changed during GPU composition");
+                    }
+                    keys.insert(keys.end(), entry.gdn_key.begin(), entry.gdn_key.end());
+                    values.insert(values.end(), entry.gdn_value.begin(), entry.gdn_value.end());
+                    gates.insert(gates.end(), entry.gdn_gate.begin(), entry.gdn_gate.end());
+                    betas.insert(betas.end(), entry.gdn_beta.begin(), entry.gdn_beta.end());
+                }
+                ggml_backend_ptr backend(ggml_backend_dev_init(destination, nullptr));
+                if (!backend) {
+                    throw std::runtime_error("cannot initialize GDN composition backend");
+                }
+                ggml_init_params params = {ggml_tensor_overhead() * 24 + ggml_graph_overhead_custom(32, false), nullptr, true};
+                ggml_context_ptr ctx(ggml_init(params));
+                if (!ctx) {
+                    throw std::runtime_error("cannot create GDN composition graph");
+                }
+                auto * key = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, d, kh, n, 1);
+                auto * value = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, d, vh, n, 1);
+                auto * value_zero = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, d, vh, n, 1);
+                auto * gate = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 1, vh, n, 1);
+                auto * beta = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 1, vh, n, 1);
+                auto * transform = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, d, d, vh, 1);
+                auto * zero_state = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, d, d, vh, 1);
+                auto * a = ggml_gated_delta_net(ctx.get(), key, key, value_zero, gate, beta, transform, 1);
+                auto * u = ggml_gated_delta_net(ctx.get(), key, key, value, gate, beta, zero_state, 1);
+                if (!ggml_backend_dev_supports_op(destination, a) || !ggml_backend_dev_supports_op(destination, u)) {
+                    throw std::runtime_error("GDN composition is unsupported on the destination backend");
+                }
+                auto * graph = ggml_new_graph_custom(ctx.get(), 32, false);
+                ggml_build_forward_expand(graph, a);
+                ggml_build_forward_expand(graph, u);
+                ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), backend.get()));
+                if (!buffer) {
+                    throw std::runtime_error("cannot allocate GDN composition graph");
+                }
+                std::vector<float> zeros(values.size(), 0.0f);
+                ggml_backend_tensor_set(key, keys.data(), 0, ggml_nbytes(key));
+                ggml_backend_tensor_set(value, values.data(), 0, ggml_nbytes(value));
+                ggml_backend_tensor_set(value_zero, zeros.data(), 0, ggml_nbytes(value_zero));
+                ggml_backend_tensor_set(gate, gates.data(), 0, ggml_nbytes(gate));
+                ggml_backend_tensor_set(beta, betas.data(), 0, ggml_nbytes(beta));
+                ggml_backend_tensor_set(transform, transition->transform_data(), 0, ggml_nbytes(transform));
+                ggml_backend_tensor_set(zero_state, transition->zero_state_data(), 0, ggml_nbytes(zero_state));
+                if (ggml_backend_graph_compute(backend.get(), graph) != GGML_STATUS_SUCCESS) {
+                    throw std::runtime_error("GDN composition graph failed");
+                }
+                std::vector<float> new_a(d * d * vh), new_u(d * d * vh);
+                const size_t offset = n * d * vh * sizeof(float);
+                ggml_backend_tensor_get(a, new_a.data(), offset, ggml_nbytes(transform));
+                ggml_backend_tensor_get(u, new_u.data(), offset, ggml_nbytes(zero_state));
+                device_bytes = ggml_nbytes(key) + ggml_nbytes(value) + ggml_nbytes(value_zero) +
+                        ggml_nbytes(gate) + ggml_nbytes(beta) + 2 * (ggml_nbytes(transform) + ggml_nbytes(zero_state));
+                transition->replace(new_a.data(), new_u.data(), n);
+            } else {
+                for (const auto & entry : entries) {
+                    transition->append(entry.gdn_key.data(), entry.gdn_value.data(), entry.gdn_gate.data(), entry.gdn_beta.data());
+                }
+            }
+            pending_migration::gdn_build_result result;
+            result.transition = std::move(transition);
+            result.entries = std::move(entries);
+            result.device_bytes = device_bytes;
+            result.elapsed_us = ggml_time_us() - start;
+            return result;
+        });
+        return false;
+    }
+    if (!transfer_ready) {
+        return false;
+    }
+    return pending.frontier == active_runtime().memory_view->frontier;
+}
+
+llama_layer_migration_progress llama_context::get_layer_migration_progress(uint64_t request_id) const {
+    llama_layer_migration_progress result;
+    if (!migration_pending || migration_pending->request_id != request_id) {
+        return result;
+    }
+    const auto & pending = *migration_pending;
+    result.valid = pending.journal_valid;
+    result.transfer_ready = !pending.transfer || pending.transfer->ready();
+    result.active_frontier = active_runtime().memory_view->frontier;
+    result.candidate_frontier = pending.frontier;
+    result.queued_tokens = pending.journal.size();
+    result.inflight_tokens = pending.inflight_tokens;
+    return result;
+}
+
+bool llama_context::progress_layer_migration(uint64_t request_id) {
+    if (!migration_pending || migration_pending->request_id != request_id || !runtime_candidate) {
+        return false;
+    }
+    auto & pending = *migration_pending;
+    if (!pending.transfer || !pending.journal_valid) {
+        return false;
+    }
+    if (active_runtime().generation != pending.source_generation ||
+            active_runtime().memory_view->generation != pending.source_view_generation ||
+            !dynamic_cast<llama_memory_hybrid *>(memory.get())->is_append_only()) {
+        pending.journal_valid = false;
+        return false;
+    }
+    try {
+        if (pending.gdn_enabled) {
+            return progress_layer_gdn(pending);
+        }
+        if (!layer_migration_transfer_ready(request_id)) {
+            return false;
+        }
+        if (pending.replay_work.valid()) {
+            if (pending.replay_work.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+                return false;
+            }
+            publish_layer_replay(pending, pending.replay_work.get());
+            pending.inflight_tokens = 0;
+        }
+        if (!pending.journal.empty()) {
+            auto entries = std::move(pending.journal);
+            pending.journal.clear();
+            pending.inflight_tokens = entries.size();
+            ++last_layer_migration_stats.replay_batches;
+            pending.replay_work = std::async(std::launch::async, [this, &pending, entries = std::move(entries)]() mutable {
+                prepare_layer_replay(pending);
+                return run_layer_replay(pending, entries, -1);
+            });
+            return false;
+        }
+    } catch (const std::exception & error) {
+        pending.journal_valid = false;
+        runtime_candidate->state_ready = false;
+        LLAMA_LOG_WARN("%s: replay worker failed: %s\n", __func__, error.what());
+        return false;
+    }
+    return pending.frontier == active_runtime().memory_view->frontier;
 }
 
 bool llama_context::replay_layer_migration(uint64_t request_id, int32_t fail_after_tokens) {
@@ -994,6 +2125,12 @@ bool llama_context::replay_layer_migration(uint64_t request_id, int32_t fail_aft
         return false;
     }
     auto & pending = *migration_pending;
+    if (pending.replay_work.valid()) {
+        return false;
+    }
+    if (pending.transfer && !layer_migration_transfer_ready(request_id)) {
+        return false;
+    }
     auto * mem = dynamic_cast<llama_memory_hybrid *>(memory.get());
     if (!pending.replay_enabled || !pending.journal_valid || !runtime_candidate->state_ready ||
             !mem->is_append_only() || active_runtime().generation != pending.source_generation ||
@@ -1004,60 +2141,12 @@ bool llama_context::replay_layer_migration(uint64_t request_id, int32_t fail_aft
         return false;
     }
     synchronize();
-    const int64_t start = ggml_time_us();
     const auto saved_n_outputs = n_outputs;
     const auto saved_n_reused = n_reused;
     try {
-        if (!pending.replay_runtime && !pending.journal.empty()) {
-            auto runtime = std::make_unique<placement_runtime>();
-            runtime->layer_devices = runtime_candidate->layer_devices;
-            runtime->layers = runtime_candidate->layers;
-            runtime->memory_view = pending.candidate_view;
-            runtime->placement_epoch = runtime_candidate->placement_epoch;
-            runtime->backend_buf_exp_size.assign(backend_ptrs.size(), 0);
-            const size_t max_nodes = graph_max_nodes(1);
-            runtime->gf_res_prev.reset(new llm_graph_result(max_nodes));
-            runtime->sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(),
-                    backend_ptrs.size(), max_nodes, false, cparams.op_offload));
-            runtime->replay_first = pending.first;
-            runtime->replay_end = pending.end;
-            pending.replay_runtime = std::move(runtime);
-        }
-        int32_t completed = 0;
-        for (auto & entry : pending.journal) {
-            const int64_t step_start = ggml_time_us();
-            int32_t n_seq_id = 1;
-            llama_seq_id seq_id = 0;
-            llama_seq_id * seq_ids = &seq_id;
-            int8_t output = 1;
-            llama_batch batch = {1, entry.has_token ? &entry.token : nullptr, entry.hidden.data(), entry.positions.data(), &n_seq_id, &seq_ids, &output};
-            llama_batch_allocr replay_balloc(model.hparams.n_pos_per_embd());
-            if (!replay_balloc.init(batch, model.vocab, nullptr, model.hparams.n_embd, 1, false)) {
-                throw std::runtime_error("invalid replay batch");
-            }
-            auto mctx = mem->init_batch(pending.candidate_view, replay_balloc, 1, false);
-            if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS || fail_after_tokens == 0) {
-                throw std::runtime_error("replay preparation failed");
-            }
-            n_outputs = 1;
-            ggml_status status;
-            if (!process_ubatch(*pending.replay_runtime, mctx->get_ubatch(), LLM_GRAPH_TYPE_DEFAULT, mctx.get(), status)) {
-                throw std::runtime_error("replay computation failed");
-            }
-            ggml_backend_sched_synchronize(pending.replay_runtime->sched.get());
-            size_t compute_bytes = 0;
-            for (auto * backend : backend_ptrs) {
-                compute_bytes += ggml_backend_sched_get_buffer_size(pending.replay_runtime->sched.get(), backend);
-            }
-            last_layer_migration_stats.replay_compute_bytes = std::max(last_layer_migration_stats.replay_compute_bytes, compute_bytes);
-            ++last_layer_migration_stats.replay_tokens;
-            last_layer_migration_stats.replay_layer_tokens += pending.end - pending.first;
-            if (last_layer_migration_stats.replay_step_us.size() < 1024) {
-                last_layer_migration_stats.replay_step_us.push_back(ggml_time_us() - step_start);
-            }
-            if (++completed == fail_after_tokens) {
-                throw std::runtime_error("injected failure after replay computation");
-            }
+        if (!pending.journal.empty()) {
+            prepare_layer_replay(pending);
+            publish_layer_replay(pending, run_layer_replay(pending, pending.journal, fail_after_tokens));
         }
         pending.frontier = pending.candidate_view->frontier;
         runtime_candidate->state_frontier = pending.frontier;
@@ -1074,7 +2163,6 @@ bool llama_context::replay_layer_migration(uint64_t request_id, int32_t fail_aft
     }
     n_outputs = saved_n_outputs;
     n_reused = saved_n_reused;
-    last_layer_migration_stats.replay_us += ggml_time_us() - start;
     LLAMA_LOG_INFO("%s: layers [%d, %d), frontier %" PRIu64 ", tokens %zu, hidden bytes %zu, replay %.3f ms\n",
             __func__, pending.first, pending.end, pending.frontier, last_layer_migration_stats.replay_tokens,
             last_layer_migration_stats.journal_bytes, last_layer_migration_stats.replay_us / 1000.0);
@@ -1156,6 +2244,10 @@ bool llama_context::process_shadow_ubatch(const llama_ubatch & ubatch, llm_graph
 }
 
 bool llama_context::warmup_layer_migration_candidate(uint64_t request_id, uint32_t n_steps) {
+    if (migration_pending && migration_pending->request_id == request_id && migration_pending->transfer &&
+            !progress_layer_migration(request_id)) {
+        return false;
+    }
     if (!migration_pending || migration_pending->request_id != request_id || !runtime_candidate ||
             migration_pending->shadow_enabled || !runtime_candidate->state_ready ||
             !runtime_candidate->reserve_ready || n_steps < 2) {
@@ -1174,46 +2266,46 @@ bool llama_context::warmup_layer_migration_candidate(uint64_t request_id, uint32
         return false;
     }
 
-    struct tensor_snapshot {
-        ggml_tensor * tensor;
-        std::vector<uint8_t> data;
-    };
-    std::vector<tensor_snapshot> tensors;
+    return warmup_placement_runtime(*runtime_candidate, n_steps, runtime_candidate->memory_view->frontier);
+}
+
+bool llama_context::warmup_placement_runtime(placement_runtime & runtime, uint32_t n_steps, uint64_t warmup_frontier) {
+    auto * mem = dynamic_cast<llama_memory_hybrid *>(memory.get());
+    std::vector<std::pair<ggml_tensor *, ggml_tensor *>> tensors;
     std::unordered_set<ggml_tensor *> seen;
     for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
-        for (auto * tensor : mem->layer_state_tensors(runtime_candidate->memory_view, il)) {
+        for (auto * tensor : mem->layer_state_tensors(runtime.memory_view, il)) {
             if (!tensor || !seen.insert(tensor).second) {
                 continue;
             }
-            tensors.push_back({tensor, std::vector<uint8_t>(ggml_nbytes(tensor))});
-            ggml_backend_tensor_get(tensor, tensors.back().data.data(), 0, tensors.back().data.size());
+            tensors.emplace_back(tensor, tensor);
         }
     }
+    llama_memory_transfer checkpoint(tensors, 65536);
 
-    auto metadata_attn = std::make_shared<llama_kv_cache::metadata>(*runtime_candidate->memory_view->attn);
-    metadata_attn->v_cells = std::make_shared<llama_kv_cells_vec>(*runtime_candidate->memory_view->attn->v_cells);
-    const auto metadata_recurrent = std::make_shared<llama_memory_recurrent::metadata>(*runtime_candidate->memory_view->recurrent);
-    const uint64_t frontier = runtime_candidate->memory_view->frontier;
-    const bool append_only = runtime_candidate->memory_view->append_only;
+    auto metadata_attn = std::make_shared<llama_kv_cache::metadata>(*runtime.memory_view->attn);
+    metadata_attn->v_cells = std::make_shared<llama_kv_cells_vec>(*runtime.memory_view->attn->v_cells);
+    const auto metadata_recurrent = std::make_shared<llama_memory_recurrent::metadata>(*runtime.memory_view->recurrent);
+    const uint64_t frontier = runtime.memory_view->frontier;
+    const bool append_only = runtime.memory_view->append_only;
     const uint32_t saved_n_outputs = n_outputs;
     const int32_t saved_n_reused = n_reused;
 
     const auto restore = [&]() {
-        ggml_backend_sched_synchronize(runtime_candidate->sched.get());
-        for (const auto & snapshot : tensors) {
-            ggml_backend_tensor_set(snapshot.tensor, snapshot.data.data(), 0, snapshot.data.size());
-        }
-        *runtime_candidate->memory_view->attn = *metadata_attn;
-        *runtime_candidate->memory_view->recurrent = *metadata_recurrent;
-        runtime_candidate->memory_view->frontier = frontier;
-        runtime_candidate->memory_view->append_only = append_only;
-        runtime_candidate->state_frontier = frontier;
+        ggml_backend_sched_synchronize(runtime.sched.get());
+        checkpoint.copy_local();
+        *runtime.memory_view->attn = *metadata_attn;
+        *runtime.memory_view->recurrent = *metadata_recurrent;
+        runtime.memory_view->frontier = frontier;
+        runtime.memory_view->append_only = append_only;
+        runtime.state_frontier = frontier;
         n_outputs = saved_n_outputs;
         n_reused = saved_n_reused;
     };
 
     try {
         llama_token token = 0;
+        std::vector<float> hidden(runtime.replay_end >= 0 ? model.hparams.n_embd : 0, 0.0f);
         llama_pos pos = frontier;
         int32_t n_seq_id = 1;
         llama_seq_id seq_id = 0;
@@ -1222,35 +2314,42 @@ bool llama_context::warmup_layer_migration_candidate(uint64_t request_id, uint32
         llama_batch batch = {
             /*.n_tokens =*/ 1,
             /*.token    =*/ &token,
-            /*.embd     =*/ nullptr,
+            /*.embd     =*/ hidden.empty() ? nullptr : hidden.data(),
             /*.pos      =*/ &pos,
             /*.n_seq_id =*/ &n_seq_id,
             /*.seq_id   =*/ &seq_ids,
             /*.logits   =*/ &logits_flag,
         };
 
-        for (uint32_t step = 0; step < n_steps; ++step) {
-            pos = frontier + step;
+        for (uint64_t step = frontier; step < warmup_frontier + n_steps; ++step) {
+            pos = step;
             llama_batch_allocr warmup_balloc(model.hparams.n_pos_per_embd());
             if (!warmup_balloc.init(batch, model.vocab, nullptr, model.hparams.n_embd_inp(), 1, false)) {
                 throw std::runtime_error("failed to initialize candidate warmup batch");
             }
-            auto mctx = mem->init_batch(runtime_candidate->memory_view, warmup_balloc, 1, false);
+            auto mctx = mem->init_batch(runtime.memory_view, warmup_balloc, 1, false);
             if (!mctx || mctx->get_status() != LLAMA_MEMORY_STATUS_SUCCESS) {
                 throw std::runtime_error("failed to initialize candidate warmup memory");
+            }
+            if (step < warmup_frontier) {
+                // Plan input shapes without evaluating hypothetical prefix tokens.
+                if (!mctx->apply()) {
+                    throw std::runtime_error("candidate warmup metadata preparation failed");
+                }
+                continue;
             }
             n_outputs = 1;
             ggml_status status = GGML_STATUS_SUCCESS;
             const auto & ubatch = mctx->get_ubatch();
-            if (!process_ubatch(*runtime_candidate, ubatch, LLM_GRAPH_TYPE_DEFAULT, mctx.get(), status)) {
+            if (!process_ubatch(runtime, ubatch, LLM_GRAPH_TYPE_DEFAULT, mctx.get(), status)) {
                 throw std::runtime_error("candidate warmup graph failed");
             }
-            ggml_backend_sched_synchronize(runtime_candidate->sched.get());
+            ggml_backend_sched_synchronize(runtime.sched.get());
         }
-        runtime_candidate->graph_ready = true;
+        runtime.graph_ready = true;
     } catch (...) {
         restore();
-        runtime_candidate->graph_ready = false;
+        runtime.graph_ready = false;
         throw;
     }
     restore();
@@ -2170,11 +3269,16 @@ llm_graph_result * llama_context::process_ubatch(
     auto * res = runtime.gf_res_prev.get();
     auto * gf  = res->get_gf();
 
+    static const bool profile = std::getenv("LLAMA_PP_PROFILE") != nullptr;
+    llama_decode_graph_stats stats;
+
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(runtime, res, ubatch, mctx, gtype);
 
-    if (!graph_reuse_disable && res->can_reuse(gparams)) {
+    stats.parameters_match = ggml_graph_n_nodes(res->get_gf()) > 0 && res->params_match(gparams);
+    stats.reused = !graph_reuse_disable && res->can_reuse(gparams);
+    if (stats.reused) {
         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
 
         // with pipeline parallelism, the previous graph_compute_async may still be running
@@ -2184,7 +3288,9 @@ llm_graph_result * llama_context::process_ubatch(
             ggml_backend_sched_synchronize(runtime.sched.get());
         }
 
-        n_reused++;
+        if (runtime.replay_backends.empty()) {
+            n_reused++;
+        }
     } else {
         res->reset();
 
@@ -2193,7 +3299,9 @@ llm_graph_result * llama_context::process_ubatch(
 
         //const auto t_start_us = ggml_time_us();
 
+        const int64_t build_start = profile ? ggml_time_us() : 0;
         gf = model.build_graph(gparams);
+        stats.build_us = profile ? ggml_time_us() - build_start : 0;
 
         //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
 
@@ -2203,11 +3311,13 @@ llm_graph_result * llama_context::process_ubatch(
             return nullptr;
         }
 
+        const int64_t allocate_start = profile ? ggml_time_us() : 0;
         if (!ggml_backend_sched_alloc_graph(runtime.sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
         }
+        stats.allocate_us = profile ? ggml_time_us() - allocate_start : 0;
         if (runtime.replay_end >= 0) {
             validate_layer_backends(*res, runtime);
             if (res->get_logits()) {
@@ -2221,12 +3331,81 @@ llm_graph_result * llama_context::process_ubatch(
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
+        const int64_t inputs_start = profile ? ggml_time_us() : 0;
         res->set_inputs(&ubatch);
+        stats.inputs_us = profile ? ggml_time_us() - inputs_start : 0;
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    struct capture_data {
+        llama_context * ctx;
+        const llama_ubatch * ubatch;
+        const llm_graph_result * result;
+        ggml_tensor * tensor;
+    } capture {this, &ubatch, res, nullptr};
+    const bool early_capture = &runtime == runtime_active.get() && migration_pending &&
+            migration_pending->transfer && migration_pending->replay_enabled && migration_pending->journal_valid;
+    const char * reuse_views = std::getenv("GGML_SCHED_REUSE_CALLBACK_GRAPHS");
+    const bool prepared_capture = &runtime == runtime_active.get() && runtime.capture_layer >= 0 &&
+            !cparams.cb_eval && reuse_views && strcmp(reuse_views, "1") == 0;
+    const char * moe_trace_env = std::getenv("LLAMA_PP_MOE_TRACE_POS");
+    const bool moe_trace = moe_trace_env && &runtime == runtime_active.get() && ubatch.n_tokens == 1 && ubatch.pos &&
+            ubatch.pos[0] == std::atoi(moe_trace_env);
+    if (early_capture || prepared_capture || moe_trace) {
+        const bool capture_layer_input = early_capture || prepared_capture;
+        capture.tensor = capture_layer_input ? res->get_layer_inp(early_capture ? migration_pending->first : runtime.capture_layer) : nullptr;
+        ggml_backend_sched_set_eval_callback(runtime.sched.get(), [](ggml_tensor * tensor, bool ask, void * user_data) {
+            auto & data = *static_cast<capture_data *>(user_data);
+            const bool gdn_tensor = (!data.result->t_gdn_capture || std::getenv("LLAMA_PP_GDN_PACK_COMPARE")) && data.ctx->migration_pending && data.ctx->migration_pending->gdn_enabled &&
+                    llama_gdn_capture_kind(tensor, data.ctx->migration_pending->first);
+            const char * trace_pos = std::getenv("LLAMA_PP_MOE_TRACE_POS");
+            const bool moe_tensor = trace_pos && data.ubatch->pos && data.ubatch->n_tokens == 1 &&
+                    data.ubatch->pos[0] == std::atoi(trace_pos) && strncmp(ggml_get_name(tensor), "ffn_moe_topk-", 13) == 0;
+            if (ask) {
+                return tensor == data.tensor || gdn_tensor || moe_tensor;
+            }
+            if (moe_tensor) {
+                if (tensor->type != GGML_TYPE_I32 || !ggml_is_contiguous_rows(tensor)) {
+                    LLAMA_LOG_WARN("invalid MoE trace tensor %s\n", ggml_get_name(tensor));
+                    return true;
+                }
+                std::vector<int32_t> ids(tensor->ne[0]);
+                ggml_backend_tensor_get(tensor, ids.data(), 0, ids.size() * sizeof(int32_t));
+                printf("PP MOE TRACE pos=%d tensor=%s ids=", data.ubatch->pos[0], ggml_get_name(tensor));
+                for (size_t i = 0; i < ids.size(); ++i) printf("%s%d", i ? "," : "", ids[i]);
+                printf("\n");
+            }
+            if (tensor == data.tensor || gdn_tensor) {
+                try {
+                    if (tensor == data.tensor) {
+                        data.ctx->record_migration_hidden(*data.ubatch, *data.result, true);
+                    } else {
+                        data.ctx->record_migration_gdn_tensor(tensor);
+                    }
+                } catch (const std::exception & error) {
+                    data.ctx->migration_pending->journal_valid = false;
+                    data.ctx->runtime_candidate->state_ready = false;
+                    LLAMA_LOG_WARN("early migration capture failed: %s\n", error.what());
+                }
+            }
+            return true;
+        }, &capture);
+    }
+    const int64_t submit_start = profile ? ggml_time_us() : 0;
     const auto status = graph_compute(runtime, res->get_gf(), ubatch.n_tokens > 1);
+    stats.submit_us = profile ? ggml_time_us() - submit_start : 0;
+    if (&runtime == runtime_active.get()) {
+        last_decode_graph_stats = stats;
+    }
+    if (profile) {
+        LLAMA_LOG_INFO("PP GRAPH pos=%d replay=%d epoch=%" PRIu64 " reused=%d parameters=%d build_us=%" PRId64 " allocate_us=%" PRId64 " inputs_us=%" PRId64 " submit_us=%" PRId64 "\n",
+                ubatch.pos ? ubatch.pos[0] : -1, runtime.replay_end >= 0, runtime.placement_epoch,
+                stats.reused, stats.parameters_match, stats.build_us, stats.allocate_us, stats.inputs_us, stats.submit_us);
+    }
+    if (early_capture || prepared_capture || moe_trace) {
+        ggml_backend_sched_set_eval_callback(runtime.sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -3369,21 +4548,25 @@ llm_graph_params llama_context::graph_params(
         /*.ubatch      =*/ ubatch,
         /*.gtype       =*/ gtype,
         /*.sched       =*/ runtime.sched.get(),
-        /*.backend_cpu =*/ backend_cpu,
+        /*.backend_cpu =*/ runtime.replay_backends.empty() ? backend_cpu : runtime.replay_cpu,
         /*.cvec        =*/ cvec.get(),
         /*.loras       =*/ loras.get(),
         /*.mctx        =*/ mctx,
         /*.cross       =*/ &cross,
         /*.samplers    =*/ sampling.samplers,
-        /*.n_outputs   =*/ n_outputs,
+        /*.n_outputs   =*/ runtime.replay_end >= 0 ? 1 : n_outputs,
         /*.cb          =*/ graph_get_cb(runtime),
         /*.res         =*/ res,
-        /*.active_layers =*/ runtime.layers.empty() ? nullptr : &runtime.layers,
+        /*.active_layers =*/ runtime.graph_layers_override ? runtime.graph_layers_override : runtime.layers.empty() ? nullptr : &runtime.layers,
         /*.placement_epoch =*/ runtime.placement_epoch,
         /*.replay_first =*/ runtime.replay_first,
         /*.replay_end =*/ runtime.replay_end,
         /*.capture_layer =*/ &runtime == runtime_active.get() && migration_pending &&
-            migration_pending->replay_enabled && migration_pending->journal_valid ? migration_pending->first : -1,
+            migration_pending->replay_enabled && migration_pending->journal_valid ? migration_pending->first : runtime.capture_layer,
+        /*.capture_gdn_layer =*/ runtime.prepared_gdn_layer >= 0 ? runtime.prepared_gdn_layer : &runtime == runtime_active.get() && migration_pending &&
+            migration_pending->gdn_enabled && migration_pending->journal_valid && ubatch.n_tokens == 1 &&
+            std::getenv("LLAMA_PP_GDN_PACK_CAPTURE") ? migration_pending->first : -1,
+        /*.capture_gdn_copy =*/ std::getenv("LLAMA_PP_GDN_PACK_COPY") != nullptr,
     };
 }
 
@@ -3397,6 +4580,9 @@ ggml_status llama_context::graph_compute(
             placement_runtime & runtime,
             ggml_cgraph * gf,
                    bool   batched) {
+    if (!runtime.replay_backends.empty()) {
+        return ggml_backend_sched_graph_compute_async(runtime.sched.get(), gf);
+    }
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 
@@ -3427,7 +4613,7 @@ llm_graph_cb llama_context::graph_get_cb(const placement_runtime & runtime) cons
     return [&, runtime_ptr = &runtime](const llama_ubatch & ubatch, ggml_tensor * cur, const char * name, int il) {
         if (runtime_ptr->replay_end >= 0 && strcmp(name, "inp_embd") == 0) {
             const auto device = runtime_ptr->layer_devices.at(runtime_ptr->replay_first);
-            for (const auto & backend : backends) {
+            for (const auto & backend : runtime_ptr->replay_backends.empty() ? backends : runtime_ptr->replay_backends) {
                 if (ggml_backend_get_device(backend.get()) == device) {
                     ggml_backend_sched_set_tensor_backend(runtime_ptr->sched.get(), cur, backend.get());
                     break;
@@ -3445,9 +4631,9 @@ llm_graph_cb llama_context::graph_get_cb(const placement_runtime & runtime) cons
         // FIXME: fix in ggml_backend_sched
         const bool full_offload = model.n_gpu_layers() > model.hparams.n_layer_all;
         if (ubatch.n_tokens < 32 || full_offload) {
-            if (il != -1 && (strcmp(name, "norm") == 0 || strcmp(name, "l_last") == 0)) {
+            if (il != -1 && (strcmp(name, "norm") == 0 || strcmp(name, "l_last") == 0 || strcmp(name, "gdn_capture") == 0 || strcmp(name, "gdn_capture_copy") == 0)) {
                 const auto dev_layer = runtime_ptr->layer_devices.empty() ? model.dev_layer(il) : runtime_ptr->layer_devices.at(il);
-                for (const auto & backend : backends) {
+                for (const auto & backend : runtime_ptr->replay_backends.empty() ? backends : runtime_ptr->replay_backends) {
                     if (ggml_backend_get_device(backend.get()) == dev_layer) {
                         if (ggml_backend_supports_op(backend.get(), cur)) {
                             ggml_backend_sched_set_tensor_backend(runtime_ptr->sched.get(), cur, backend.get());

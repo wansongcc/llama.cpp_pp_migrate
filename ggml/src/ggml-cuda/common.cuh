@@ -1245,6 +1245,7 @@ struct ggml_cuda_graph {
     std::vector<cudaGraphNode_t> nodes;
     bool disable_due_to_gpu_arch = false;
     bool warmup_complete = false;
+    bool retained = false;
     uint64_t uid = 0;
     int64_t last_used_time = 0;
     struct node_properties {
@@ -1447,7 +1448,7 @@ struct ggml_backend_cuda_context {
         if (time_now - last_graph_eviction_sweep >= 5'000'000) {
             last_graph_eviction_sweep = time_now;
             for (auto it = cuda_graphs.begin(); it != cuda_graphs.end(); ) {
-                if (time_now - it->second->last_used_time >= 10'000'000) {
+                if (!it->second->retained && time_now - it->second->last_used_time >= 10'000'000) {
                     it = cuda_graphs.erase(it);
                     cuda_graph_evictions++;
                 } else {

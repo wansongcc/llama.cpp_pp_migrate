@@ -20,6 +20,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <algorithm>
+#include <map>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -825,6 +827,7 @@ struct ggml_backend_sched {
 
     ggml_backend_sched_eval_callback callback_eval;
     void * callback_eval_user_data;
+    std::map<std::tuple<uint64_t, int, int>, uint64_t> * callback_graph_uids;
 
     char * context_buffer;
     size_t context_buffer_size;
@@ -1593,6 +1596,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         graph_copy->leafs[graph_copy->n_leafs++] = leaf;
     }
 
+    if (sched->callback_graph_uids) {
+        sched->callback_graph_uids->clear();
+    }
     // set ids for all splits
     for (int i = 0; i < sched->n_splits; ++i) {
         sched->splits[i].graph.uid = ggml_graph_next_uid();
@@ -1821,6 +1827,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
 
                 struct ggml_cgraph gv = ggml_graph_view(&split->graph, j0, j1 + 1);
+                // Enable only for callbacks that read tensors without changing the graph.
+                const char * reuse_views = getenv("GGML_SCHED_REUSE_CALLBACK_GRAPHS");
+                if (reuse_views && strcmp(reuse_views, "1") == 0) {
+                    if (!sched->callback_graph_uids) {
+                        sched->callback_graph_uids = new std::map<std::tuple<uint64_t, int, int>, uint64_t>();
+                    }
+                    const auto key = std::make_tuple(split->graph.uid, j0, j1 + 1);
+                    auto & uid = (*sched->callback_graph_uids)[key];
+                    if (!uid) {
+                        uid = ggml_graph_next_uid();
+                    }
+                    gv.uid = uid;
+                }
 
                 enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
                 if (ec != GGML_STATUS_SUCCESS) {
@@ -1947,6 +1966,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     free(sched->context_buffer);
     free(sched->graph.nodes);
     free(sched->graph.leafs);
+    delete sched->callback_graph_uids;
     free(sched);
 }
 

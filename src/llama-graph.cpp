@@ -22,6 +22,7 @@
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <cstdlib>
 #include <unordered_set>
 
 // dedup helpers
@@ -60,6 +61,12 @@ static bool can_reuse_kq_mask(
     res &= (kq_mask->ne[1] == n_tokens/n_stream);
     res &= (kq_mask->ne[2] == 1);
     res &= (kq_mask->ne[3] == n_stream);
+    static const bool profile = std::getenv("LLAMA_PP_PROFILE") != nullptr;
+    if (profile && !res) {
+        LLAMA_LOG_INFO("PP REUSE mask old_kv=%lld new_kv=%lld old_tokens=%lld new_tokens=%lld old_streams=%lld new_streams=%lld\n",
+                (long long) kq_mask->ne[0], (long long) n_kv, (long long) kq_mask->ne[1],
+                (long long) (n_tokens/n_stream), (long long) kq_mask->ne[3], (long long) n_stream);
+    }
 
     return res;
 }
@@ -1140,6 +1147,13 @@ bool llm_graph_input_mem_hybrid::can_reuse(const llm_graph_params & params) {
 
     res &= inp_rs->head == mctx->get_recr()->get_head();
     res &= inp_rs->rs_z == mctx->get_recr()->get_rs_z();
+    static const bool profile = std::getenv("LLAMA_PP_PROFILE") != nullptr;
+    if (profile && !res) {
+        LLAMA_LOG_INFO("PP REUSE hybrid old_head=%lld new_head=%lld old_rs_z=%lld new_rs_z=%lld old_rs=%lld new_rs=%lld\n",
+                (long long) inp_rs->head, (long long) mctx->get_recr()->get_head(),
+                (long long) inp_rs->rs_z, (long long) mctx->get_recr()->get_rs_z(),
+                (long long) inp_rs->s_copy->ne[0], (long long) mctx->get_recr()->get_n_rs());
+    }
 
     return res;
 }
@@ -1334,6 +1348,9 @@ void llm_graph_result::reset() {
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
+    t_gdn_capture = nullptr;
+    gdn_capture_sizes = {};
+    gdn_capture_dim = gdn_capture_key_heads = gdn_capture_value_heads = 0;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -1369,6 +1386,9 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
 }
 
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
+    if (t_gdn_capture != nullptr) {
+        ggml_set_output(t_gdn_capture);
+    }
     if (params.capture_layer >= 0) {
         GGML_ASSERT(t_layer_inp[params.capture_layer]);
         ggml_set_output(t_layer_inp[params.capture_layer]);
@@ -1418,6 +1438,13 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
 
 bool llm_graph_result::can_reuse(const llm_graph_params & params) {
     if (!this->params.allow_reuse(params)) {
+        static const bool profile = std::getenv("LLAMA_PP_PROFILE") != nullptr;
+        if (profile) {
+            LLAMA_LOG_INFO("PP REUSE parameters epoch=%llu/%llu capture=%d/%d tokens=%u/%u outputs=%u/%u\n",
+                    (unsigned long long) this->params.placement_epoch, (unsigned long long) params.placement_epoch,
+                    this->params.capture_layer, params.capture_layer, this->params.ubatch.n_tokens, params.ubatch.n_tokens,
+                    this->params.n_outputs, params.n_outputs);
+        }
         if (debug > 1) {
             LLAMA_LOG_DEBUG("%s: cannot reuse graph due to incompatible graph parameters\n", __func__);
         }
@@ -1474,6 +1501,8 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     hparams          (params.hparams),
     cparams          (params.cparams),
     ubatch           (params.ubatch),
+    capture_gdn_layer(params.capture_gdn_layer),
+    capture_gdn_copy (params.capture_gdn_copy),
     n_embd           (hparams.n_embd),
     n_layer          (hparams.n_layer()),
     n_layer_nextn    (hparams.n_layer_nextn),

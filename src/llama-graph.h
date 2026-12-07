@@ -6,6 +6,7 @@
 #include "llama-adapter.h"
 
 #include <cstdint>
+#include <array>
 #include <vector>
 #include <memory>
 #include <set>
@@ -823,11 +824,13 @@ struct llm_graph_params {
     int32_t replay_first = 0;
     int32_t replay_end = -1;
     int32_t capture_layer = -1;
+    int32_t capture_gdn_layer = -1;
+    bool capture_gdn_copy = false;
 
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
-        if (replay_first != other.replay_first || replay_end != other.replay_end || capture_layer != other.capture_layer) {
+        if (replay_first != other.replay_first || replay_end != other.replay_end || capture_layer != other.capture_layer || capture_gdn_layer != other.capture_gdn_layer || capture_gdn_copy != other.capture_gdn_copy) {
             return false;
         }
         if (placement_epoch != other.placement_epoch || active_layers != other.active_layers) {
@@ -945,6 +948,7 @@ public:
     //   contexts of the input tensors of the graph and we can reuse it for another computation
     // return true if the graph was updated and can be reused
     bool can_reuse(const llm_graph_params & params);
+    bool params_match(const llm_graph_params & other) const { return params.allow_reuse(other); }
 
     llm_graph_input_i * add_input(llm_graph_input_ptr input);
 
@@ -965,6 +969,11 @@ public:
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
 
     std::vector<ggml_tensor *> t_layer_inp;
+    ggml_tensor * t_gdn_capture = nullptr;
+    std::array<size_t, 5> gdn_capture_sizes = {};
+    int64_t gdn_capture_dim = 0;
+    int64_t gdn_capture_key_heads = 0;
+    int64_t gdn_capture_value_heads = 0;
 
     std::vector<ggml_tensor *> t_sampled;
     std::vector<ggml_tensor *> t_sampled_probs;
@@ -1015,6 +1024,8 @@ struct llm_graph_context {
     const llama_hparams & hparams;
     const llama_cparams & cparams;
     const llama_ubatch  & ubatch;
+    const int32_t capture_gdn_layer;
+    const bool capture_gdn_copy;
 
     const int64_t n_embd;
     const int64_t n_layer;

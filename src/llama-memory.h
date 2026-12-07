@@ -6,6 +6,8 @@
 #include <map>
 #include <memory>
 #include <functional>
+#include <utility>
+#include <vector>
 
 struct llama_ubatch;
 
@@ -87,6 +89,25 @@ struct llama_memory_layer_move {
 };
 
 using llama_memory_layer_move_ptr = std::unique_ptr<llama_memory_layer_move>;
+
+// Capture after source compute completes. Destination tensors must outlive the transfer.
+class llama_memory_transfer {
+public:
+    llama_memory_transfer(const std::vector<std::pair<ggml_tensor *, ggml_tensor *>> & tensors, size_t chunk_bytes);
+    ~llama_memory_transfer();
+    bool matches(const std::vector<std::pair<ggml_tensor *, ggml_tensor *>> & tensors) const;
+    void capture(size_t chunk_bytes);
+    void prepare_worker();
+    void start();
+    void copy_local();
+    bool ready() const;
+    bool wait();
+    size_t copied_bytes() const;
+
+private:
+    struct impl;
+    std::unique_ptr<impl> data;
+};
 
 // general concept of LLM memory
 // the KV cache is a type of LLM memory, but there can be other types

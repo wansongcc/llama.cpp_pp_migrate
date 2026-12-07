@@ -15,14 +15,19 @@
 #include "../src/llama-model.h"
 #include "../src/llama-context.h"
 #include "../src/llama-memory-hybrid.h"
+#include "../src/llama-gdn-transition.h"
 
 #include <cinttypes>
+#include <chrono>
+#include <thread>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <random>
 #include <stdexcept>
@@ -73,7 +78,24 @@ static void set_tensor_data(struct ggml_tensor * tensor, void * userdata) {
 }
 
 static void usage(char ** argv) {
-    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-o/--out dir] [-v N] [--pp-replicas] [--pp-rpc endpoint-a endpoint-b] [--pp-model path] [--pp-low-vram] [--pp-replay-acceptance] [--pp-replay-costs] [-h/--help]\n", argv[0]);
+    printf("Usage: %s [-a/--arch arch] [-s/--seed seed] [-o/--out dir] [-v N] [--pp-replicas] [--pp-rpc endpoint-a endpoint-b] [--pp-rpc-list endpoint,... --pp-split weight,...] [--pp-model path] [--pp-low-vram] [--pp-replay-acceptance] [--pp-replay-costs] [--pp-async ctx prefix first end suffix idle_ms rounds chunk_bytes] [--pp-async-idle-warm] [--pp-async-prepare] [--pp-async-prepare-warm] [--pp-async-prepare-transfer] [--pp-async-prepare-replay] [--pp-async-matrix] [--pp-async-study] [--pp-stage1] [--pp-stage1-tokens N] [--pp-stage1-threshold-us N] [-h/--help]\n", argv[0]);
+}
+
+static std::vector<std::string> pp_csv_values(const std::string & text) {
+    std::vector<std::string> values;
+    size_t start = 0;
+    while (true) {
+        const size_t end = text.find(',', start);
+        const auto value = text.substr(start, end == std::string::npos ? end : end - start);
+        if (value.empty()) {
+            return {};
+        }
+        values.push_back(value);
+        if (end == std::string::npos) {
+            return values;
+        }
+        start = end + 1;
+    }
 }
 
 static std::vector<llama_token> get_tokens(const uint32_t n_tokens, const uint32_t n_vocab, const size_t seed){
@@ -100,7 +122,7 @@ static gguf_context_ptr get_gguf_ctx(const llm_arch arch, const bool moe) {
     if (arch == LLM_ARCH_LLAMA4) {
         n_layer = 4; // hparams.n_no_rope_layer_step is hard-coded to 4
     } else if (arch == LLM_ARCH_QWEN35MOE) {
-        n_layer = 4; // cover a full layer followed by a recurrent layer at a PP boundary
+        n_layer = std::getenv("LLAMA_PP_GDN_FIXTURE_LAYERS6") ? 6 : 4;
     } else if (arch == LLM_ARCH_GEMMA4) {
         n_embd = 128;
         n_head = 2;
@@ -838,7 +860,7 @@ static void pp_append(std::vector<float> & dst, std::vector<float> src) {
 
 static std::pair<double, double> pp_compare_logits(
         const std::vector<float> & expected, const std::vector<float> & actual,
-        double abs_tol = 1e-4, double rel_tol = 1e-4) {
+        double abs_tol = 1e-4, double rel_tol = 1e-4, bool fail_on_mismatch = true) {
     if (expected.size() != actual.size()) {
         throw std::runtime_error("PP logit result size changed");
     }
@@ -849,7 +871,12 @@ static std::pair<double, double> pp_compare_logits(
         const double rel = diff/std::max(std::abs(double(expected[i])), 1e-12);
         max_abs = std::max(max_abs, diff);
         max_rel = std::max(max_rel, rel);
-        if (!std::isfinite(actual[i]) || diff > abs_tol + rel_tol*std::abs(double(expected[i]))) {
+        if (!std::isfinite(actual[i])) {
+            throw std::runtime_error("PP layer migration produced nonfinite logits");
+        }
+        if (fail_on_mismatch && diff > abs_tol + rel_tol*std::abs(double(expected[i]))) {
+            fprintf(stderr, "PP logit mismatch: index=%zu expected=%.9g actual=%.9g abs=%.9g rel=%.9g\n",
+                    i, expected[i], actual[i], diff, rel);
             throw std::runtime_error("PP layer migration changed logits beyond tolerance");
         }
     }
@@ -1177,7 +1204,7 @@ static void pp_replay_matrix(llama_model & model, const std::vector<ggml_backend
             replay_us.size(), replay.median / 1000.0, replay.p95 / 1000.0, promote.median / 1000.0, promote.p95 / 1000.0, journal_peak, compute_peak);
 }
 
-static int test_layer_replicas(size_t seed, const std::vector<std::string> & rpc_endpoints) {
+static std::vector<ggml_backend_dev_t> pp_devices(const std::vector<std::string> & rpc_endpoints) {
     std::vector<ggml_backend_dev_t> devices;
     if (!rpc_endpoints.empty()) {
         auto * rpc = ggml_backend_reg_by_name("RPC");
@@ -1185,7 +1212,7 @@ static int test_layer_replicas(size_t seed, const std::vector<std::string> & rpc
         auto add_server = rpc ? (add_server_t) ggml_backend_reg_get_proc_address(rpc, "ggml_backend_rpc_add_server") : nullptr;
         if (!add_server) {
             fprintf(stderr, "SKIP: RPC backend is unavailable\n");
-            return 77;
+            return {};
         }
         for (const auto & endpoint : rpc_endpoints) {
             auto * reg = add_server(endpoint.c_str());
@@ -1201,9 +1228,231 @@ static int test_layer_replicas(size_t seed, const std::vector<std::string> & rpc
             devices.push_back(dev);
         }
     }
+    return devices;
+}
+
+struct pp_gdn_trace {
+    int layer;
+    std::vector<float> key, value, gate, beta;
+    size_t dim = 0, key_heads = 0, value_heads = 0;
+};
+
+static bool pp_gdn_trace_callback(ggml_tensor * tensor, bool ask, void * userdata) {
+    auto & trace = *static_cast<pp_gdn_trace *>(userdata);
+    const std::string suffix = "-" + std::to_string(trace.layer);
+    const std::string name = tensor->name;
+    const bool key = name == "k_conv_predelta" + suffix;
+    const bool value = name == "v_conv_predelta" + suffix;
+    const bool gate = name == "gate" + suffix;
+    const bool beta = name == "beta_sigmoid" + suffix;
+    if (!key && !value && !gate && !beta) {
+        return false;
+    }
+    if (ask) {
+        return true;
+    }
+    if (tensor->type != GGML_TYPE_F32 || !ggml_is_contiguous(tensor)) {
+        throw std::runtime_error("GDN trace requires contiguous F32 tensors");
+    }
+    auto & out = key ? trace.key : value ? trace.value : gate ? trace.gate : trace.beta;
+    out.resize(ggml_nelements(tensor));
+    ggml_backend_tensor_get(tensor, out.data(), 0, ggml_nbytes(tensor));
+    if (key) {
+        trace.dim = tensor->ne[0];
+        trace.key_heads = tensor->ne[1];
+    }
+    if (value) {
+        trace.value_heads = tensor->ne[1];
+    }
+    return true;
+}
+
+static int pp_gdn_trace_model(llama_model & model, size_t seed,
+        const std::vector<ggml_backend_dev_t> & placement, int layer) {
+    if (layer < 0 || !model.hparams.is_recr(layer)) {
+        throw std::runtime_error("Qwen35MoE fixture has no recurrent layer");
+    }
+    pp_gdn_trace trace{};
+    trace.layer = layer;
+    auto params = llama_context_default_params();
+    params.n_ctx = 64;
+    params.n_batch = 1;
+    params.n_ubatch = 1;
+    params.n_seq_max = 1;
+    params.n_threads = 4;
+    params.n_threads_batch = 4;
+    params.cb_eval = pp_gdn_trace_callback;
+    params.cb_eval_user_data = &trace;
+    const char * length_env = std::getenv("LLAMA_PP_GDN_TRACE_TOKENS");
+    const int length = length_env ? std::atoi(length_env) : 32;
+    if (length <= 0 || length > 48) {
+        throw std::invalid_argument("GDN trace length must be between 1 and 48");
+    }
+    const int frontier = 8 + length;
+    const auto tokens = get_tokens(frontier + 8, model.vocab.n_tokens(), seed);
+    std::vector<float> expected;
+    std::vector<uint8_t> expected_conv;
+    std::vector<float> expected_state;
+    {
+        llama_context reference_ctx(model, params, placement);
+        pp_decode_tokens(reference_ctx, {tokens.begin(), tokens.begin() + frontier});
+        auto * memory = dynamic_cast<llama_memory_hybrid *>(reference_ctx.get_memory());
+        if (!memory) {
+            throw std::runtime_error("GDN reference requires hybrid memory");
+        }
+        const auto tensors = memory->layer_state_tensors(layer);
+        if (tensors.size() != 2) {
+            throw std::runtime_error("unexpected GDN reference state tensors");
+        }
+        expected_conv.resize(ggml_nbytes(tensors[0]));
+        ggml_backend_tensor_get(tensors[0], expected_conv.data(), 0, expected_conv.size());
+        expected_state.resize(ggml_nelements(tensors[1]));
+        ggml_backend_tensor_get(tensors[1], expected_state.data(), 0, ggml_nbytes(tensors[1]));
+        expected = pp_decode_tokens(reference_ctx, {tokens.begin() + frontier, tokens.end()}, frontier);
+    }
+    llama_context ctx(model, params, placement);
+    auto * memory = dynamic_cast<llama_memory_hybrid *>(ctx.get_memory());
+    if (!memory) {
+        throw std::runtime_error("GDN trace requires hybrid memory");
+    }
+    pp_decode_tokens(ctx, {tokens.begin(), tokens.begin() + 8});
+    auto state_tensors = memory->layer_state_tensors(layer);
+    if (state_tensors.size() != 2 || state_tensors[1]->type != GGML_TYPE_F32) {
+        throw std::runtime_error("unexpected GDN trace state tensors");
+    }
+    std::vector<float> initial(ggml_nelements(state_tensors[1]));
+    ggml_backend_tensor_get(state_tensors[1], initial.data(), 0, ggml_nbytes(state_tensors[1]));
+    std::unique_ptr<llama_gdn_transition> transition;
+    std::unique_ptr<llama_gdn_transition_fp64> transition_fp64;
+    const bool use_fp64 = std::getenv("LLAMA_PP_GDN_FP64") != nullptr;
+    int64_t append_us = 0;
+    for (int i = 8; i < frontier; ++i) {
+        trace.key.clear(); trace.value.clear(); trace.gate.clear(); trace.beta.clear();
+        pp_decode_tokens(ctx, {tokens[i]}, i);
+        if (trace.key.size() != trace.dim * trace.key_heads || trace.value.size() != trace.dim * trace.value_heads ||
+                trace.gate.size() != trace.value_heads || trace.beta.size() != trace.value_heads ||
+                initial.size() != trace.dim * trace.dim * trace.value_heads) {
+            throw std::runtime_error("incomplete GDN trace inputs");
+        }
+        if (use_fp64 && !transition_fp64) {
+            transition_fp64 = std::make_unique<llama_gdn_transition_fp64>(trace.dim, trace.value_heads, trace.key_heads);
+        } else if (!use_fp64 && !transition) {
+            transition = std::make_unique<llama_gdn_transition>(trace.dim, trace.value_heads, trace.key_heads);
+        }
+        const int64_t append_start = ggml_time_us();
+        if (use_fp64) {
+            transition_fp64->append(trace.key.data(), trace.value.data(), trace.gate.data(), trace.beta.data());
+        } else {
+            transition->append(trace.key.data(), trace.value.data(), trace.gate.data(), trace.beta.data());
+        }
+        append_us += ggml_time_us() - append_start;
+        if (i == 8 || i == 9 || i == 15 || i + 1 == frontier) {
+            std::vector<float> reference(initial.size());
+            ggml_backend_tensor_get(state_tensors[1], reference.data(), 0, ggml_nbytes(state_tensors[1]));
+            const int64_t apply_start = ggml_time_us();
+            const auto actual = use_fp64 ? transition_fp64->apply(initial.data()) : transition->apply(initial.data());
+            const int64_t apply_us = ggml_time_us() - apply_start;
+            double error = 0.0, norm = 0.0, max_abs = 0.0;
+            for (size_t j = 0; j < actual.size(); ++j) {
+                const double delta = double(actual[j]) - reference[j];
+                error += delta * delta;
+                norm += double(reference[j]) * reference[j];
+                max_abs = std::max(max_abs, std::abs(delta));
+            }
+            const double relative = std::sqrt(error / std::max(norm, 1e-30));
+            printf("PP GDN TRACE tokens=%zu dim=%zu key_heads=%zu value_heads=%zu fp64=%d transition_bytes=%zu append_us=%" PRId64 " apply_us=%" PRId64 " max_abs=%.9g relative_l2=%.9g\n",
+                    use_fp64 ? transition_fp64->n_tokens() : transition->n_tokens(), trace.dim, trace.key_heads, trace.value_heads, use_fp64,
+                    use_fp64 ? transition_fp64->size_bytes() : transition->size_bytes(), append_us, apply_us, max_abs, relative);
+            if (!std::isfinite(relative) || relative > 1e-4) {
+                throw std::runtime_error("GDN trace state mismatch");
+            }
+        }
+    }
+    std::vector<uint8_t> actual_conv(ggml_nbytes(state_tensors[0]));
+    ggml_backend_tensor_get(state_tensors[0], actual_conv.data(), 0, actual_conv.size());
+    if (actual_conv != expected_conv) {
+        throw std::runtime_error("GDN trace convolution state changed");
+    }
+    printf("PP GDN CONV bytes=%zu exact=1\n", actual_conv.size());
+    std::vector<float> actual_state(initial.size());
+    ggml_backend_tensor_get(state_tensors[1], actual_state.data(), 0, ggml_nbytes(state_tensors[1]));
+    double baseline_abs = 0.0;
+    for (size_t i = 0; i < actual_state.size(); ++i) {
+        baseline_abs = std::max(baseline_abs, std::abs(double(actual_state[i]) - expected_state[i]));
+    }
+    printf("PP GDN BASELINE state_max_abs=%.9g\n", baseline_abs);
+    const auto reconstructed = use_fp64 ? transition_fp64->apply(initial.data()) : transition->apply(initial.data());
+    if (std::getenv("LLAMA_PP_GDN_TEST_STALE")) {
+        double error = 0.0, norm = 0.0, max_abs = 0.0;
+        for (size_t i = 0; i < initial.size(); ++i) {
+            const double delta = double(initial[i]) - expected_state[i];
+            error += delta * delta;
+            norm += double(expected_state[i]) * expected_state[i];
+            max_abs = std::max(max_abs, std::abs(delta));
+        }
+        ggml_backend_tensor_set(state_tensors[1], initial.data(), 0, ggml_nbytes(state_tensors[1]));
+        printf("PP GDN NEGATIVE CONTROL state_max_abs=%.9g state_relative_l2=%.9g\n", max_abs, std::sqrt(error / std::max(norm, 1e-30)));
+    } else if (!std::getenv("LLAMA_PP_GDN_SKIP_APPLY")) {
+        ggml_backend_tensor_set(state_tensors[1], reconstructed.data(), 0, ggml_nbytes(state_tensors[1]));
+    }
+    const auto actual = pp_decode_tokens(ctx, {tokens.begin() + frontier, tokens.end()}, frontier);
+    double max_abs = 0.0, squared = 0.0, expected_squared = 0.0;
+    size_t top1_matches = 0;
+    const size_t vocab = model.vocab.n_tokens();
+    for (size_t token = 0; token < 8; ++token) {
+        size_t expected_top = 0, actual_top = 0;
+        double token_max_abs = 0.0;
+        for (size_t i = 0; i < vocab; ++i) {
+            const size_t j = token * vocab + i;
+            const double delta = double(actual[j]) - expected[j];
+            max_abs = std::max(max_abs, std::abs(delta));
+            token_max_abs = std::max(token_max_abs, std::abs(delta));
+            squared += delta * delta;
+            expected_squared += double(expected[j]) * expected[j];
+            if (expected[j] > expected[token * vocab + expected_top]) expected_top = i;
+            if (actual[j] > actual[token * vocab + actual_top]) actual_top = i;
+        }
+        top1_matches += expected_top == actual_top;
+        printf("PP GDN CONTINUATION TOKEN pos=%zu max_abs=%.9g top1_match=%d\n", token, token_max_abs, expected_top == actual_top);
+    }
+    const double relative_l2 = std::sqrt(squared / std::max(expected_squared, 1e-30));
+    printf("PP GDN CONTINUATION tokens=8 apply=%d max_abs=%.9g relative_l2=%.9g top1_matches=%zu\n",
+            !std::getenv("LLAMA_PP_GDN_SKIP_APPLY"), max_abs, relative_l2, top1_matches);
+    if (!std::isfinite(relative_l2) || relative_l2 > 1e-4 || top1_matches != 8) {
+        throw std::runtime_error("GDN reconstruction changed continuation logits");
+    }
+    return 0;
+}
+
+static int pp_gdn_trace_fixture(size_t seed, const std::vector<ggml_backend_dev_t> & devices) {
+    auto metadata = get_gguf_ctx(LLM_ARCH_QWEN35MOE, true);
+    auto model_params = llama_model_default_params();
+    std::vector<ggml_backend_dev_t> model_devices = {devices[0], nullptr};
+    model_params.devices = model_devices.data();
+    model_params.n_gpu_layers = 999;
+    llama_model_ptr model(llama_model_init_from_user(metadata.get(), set_tensor_data, &seed, model_params));
+    if (!model) {
+        throw std::runtime_error("could not create Qwen35MoE GDN trace model");
+    }
+    int layer = -1;
+    for (uint32_t i = 0; i < model->hparams.n_layer(); ++i) {
+        if (model->hparams.is_recr(i)) {
+            layer = i;
+            break;
+        }
+    }
+    return pp_gdn_trace_model(*model, seed, std::vector<ggml_backend_dev_t>(model->hparams.n_layer(), devices[0]), layer);
+}
+
+static int test_layer_replicas(size_t seed, const std::vector<std::string> & rpc_endpoints) {
+    const auto devices = pp_devices(rpc_endpoints);
     if (devices.size() < 2) {
         fprintf(stderr, "SKIP: PP replica test requires two GPU devices\n");
         return 77;
+    }
+
+    if (std::getenv("LLAMA_PP_GDN_TRACE")) {
+        return pp_gdn_trace_fixture(seed, devices);
     }
 
     auto metadata = get_gguf_ctx(LLM_ARCH_QWEN3NEXT, true);
@@ -1342,6 +1591,84 @@ static int test_layer_replicas(size_t seed, const std::vector<std::string> & rpc
     if (run_placement() != expected) {
         throw std::runtime_error("initial placement changed inference results");
     }
+    {
+        const std::vector<ggml_backend_dev_t> original = {devices[0], devices[0], devices[1], devices[1]};
+        llama_context ctx(*model, cparams, original);
+        auto actual = pp_decode_tokens(ctx, {tokens.begin(), tokens.begin() + 6});
+        auto * mem = dynamic_cast<llama_memory_hybrid *>(ctx.get_memory());
+        auto next = original;
+        next[0] = next[1] = devices[1];
+        auto candidate = mem->clone_active_view(next);
+        std::vector<llama_memory_layer_move_ptr> moves;
+        std::vector<std::pair<ggml_tensor *, ggml_tensor *>> tensors;
+        std::vector<std::vector<uint8_t>> checkpoint;
+        size_t bytes = 0;
+        for (int il = 0; il < 2; ++il) {
+            moves.push_back(mem->prepare_layer_move(il, devices[1]));
+            const auto source = mem->layer_state_tensors(il);
+            const auto target = mem->layer_state_tensors(candidate, il);
+            for (size_t i = 0; i < source.size(); ++i) {
+                tensors.emplace_back(source[i], target.at(i));
+                checkpoint.emplace_back(ggml_nbytes(source[i]));
+                ggml_backend_tensor_get(source[i], checkpoint.back().data(), 0, checkpoint.back().size());
+                bytes += checkpoint.back().size();
+            }
+        }
+        llama_memory_transfer transfer(tensors, 4096);
+        // Change live state before starting transport to detect accidental live-state reads.
+        pp_append(actual, pp_decode_tokens(ctx, {tokens[6]}, 6));
+        transfer.start();
+        pp_append(actual, pp_decode_tokens(ctx, {tokens.begin() + 7, tokens.end()}, 7));
+        if (!transfer.wait() || !transfer.ready() || transfer.copied_bytes() != bytes) {
+            throw std::runtime_error("checkpoint transfer did not complete");
+        }
+        for (size_t i = 0; i < tensors.size(); ++i) {
+            std::vector<uint8_t> copied(checkpoint[i].size());
+            ggml_backend_tensor_get(tensors[i].second, copied.data(), 0, copied.size());
+            if (copied != checkpoint[i]) {
+                throw std::runtime_error("background transfer changed checkpoint state");
+            }
+        }
+        pp_compare_logits(expected, actual);
+        for (size_t il = 0; il < original.size(); ++il) {
+            if (ctx.get_layer_device(il) != original[il]) {
+                throw std::runtime_error("checkpoint transfer changed active placement");
+            }
+        }
+        printf("PP checkpoint transfer: %zu bytes exact, live decode and placement preserved\n", bytes);
+    }
+    for (bool cancel : {false, true}) {
+        const std::vector<ggml_backend_dev_t> original = {devices[0], devices[0], devices[1], devices[1]};
+        llama_context ctx(*model, cparams, original);
+        auto actual = pp_decode_tokens(ctx, {tokens.begin(), tokens.begin() + 6});
+        const auto id = ctx.migrate_layers_async_begin(0, 2, devices[1], 4096, 32);
+        pp_append(actual, pp_decode_tokens(ctx, {tokens.begin() + 6, tokens.begin() + 10}, 6));
+        if (cancel) {
+            ctx.migrate_layers_async_cancel(id);
+        } else {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (!ctx.progress_layer_migration(id)) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    throw std::runtime_error("background checkpoint transfer timed out");
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (!ctx.migrate_layers_async_commit(id)) {
+                throw std::runtime_error("background checkpoint replay or commit failed");
+            }
+        }
+        pp_append(actual, pp_decode_tokens(ctx, {tokens.begin() + 10, tokens.end()}, 10));
+        pp_compare_logits(expected, actual);
+        for (int il = 0; il < 2; ++il) {
+            if (ctx.get_layer_device(il) != devices[cancel ? 0 : 1]) {
+                throw std::runtime_error("background migration final placement mismatch");
+            }
+        }
+        const auto & stats = ctx.get_last_layer_migration_stats();
+        printf("PP background checkpoint: %s, logits and placement verified, replay=%zu batches=%zu foreground_during_transfer=%zu foreground_during_replay=%zu\n",
+                cancel ? "cancel" : "replay/commit", stats.replay_tokens, stats.replay_batches,
+                stats.foreground_tokens_during_transfer, stats.foreground_tokens_during_replay);
+    }
     const int32_t intervals[][3] = {{1, 2, 1}, {2, 3, 0}, {0, 2, 1}, {2, 4, 0}};
     for (const auto & interval : intervals) {
         const int32_t first = interval[0];
@@ -1479,10 +1806,53 @@ static int test_layer_replicas(size_t seed, const std::vector<std::string> & rpc
     {
         const std::vector<ggml_backend_dev_t> original = {devices[0], devices[0], devices[1], devices[1]};
         llama_context ctx(*model, cparams, original);
+        ctx.prepare_layer_migration_candidate(1, 2, devices[1], -1, true);
+    }
+    for (bool prepared_transfer : {false, true}) {
+        const std::vector<ggml_backend_dev_t> original = {devices[0], devices[0], devices[1], devices[1]};
+        llama_context ctx(*model, cparams, original);
+        ctx.prepare_layer_migration_candidate(1, 2, devices[1], 6, prepared_transfer, prepared_transfer);
+        if (const char * delay = std::getenv("LLAMA_PP_WARMUP_DELAY_MS")) {
+            const int ms = std::atoi(delay);
+            if (ms < 0 || ms > 20000) {
+                throw std::invalid_argument("invalid warmup test delay");
+            }
+            printf("PP PREPARED DELAY ms=%d\n", ms);
+            fflush(stdout);
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        }
         auto result = pp_decode_tokens(ctx, {tokens.begin(), tokens.begin() + 6});
         std::vector<uint8_t> state_before(llama_state_seq_get_size(&ctx, 0));
         llama_state_seq_get_data(&ctx, state_before.data(), state_before.size(), 0);
-        const auto request_id = ctx.migrate_layers_async_begin(1, 2, devices[1]);
+        const auto request_id = ctx.migrate_layers_async_begin(1, 2, devices[1], prepared_transfer ? 65536 : 0, 8);
+        if (prepared_transfer) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+            while (!ctx.layer_migration_transfer_ready(request_id)) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    throw std::runtime_error("prepared checkpoint transfer timed out");
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (!ctx.get_last_layer_migration_stats().prepared_checkpoint || !ctx.get_last_layer_migration_stats().prepared_replay) {
+                throw std::runtime_error("prepared transfer or replay was not reused");
+            }
+            pp_append(result, pp_decode_tokens(ctx, {tokens[6]}, 6));
+            while (!ctx.progress_layer_migration(request_id)) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    throw std::runtime_error("prepared replay timed out");
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (ctx.get_last_layer_migration_stats().replay_tokens != 1) {
+                throw std::runtime_error("prepared replay did not advance the checkpoint");
+            }
+            const char * one_fence = std::getenv("LLAMA_PP_REPLAY_ONE_FENCE");
+            if (one_fence && strcmp(one_fence, "1") == 0 && ctx.get_last_layer_migration_stats().replay_fences != 1) {
+                throw std::runtime_error("replay device completion was not fenced once");
+            }
+            state_before.resize(llama_state_seq_get_size(&ctx, 0));
+            llama_state_seq_get_data(&ctx, state_before.data(), state_before.size(), 0);
+        }
         if (ctx.get_layer_device(1) != devices[0]) {
             throw std::runtime_error("async migration begin changed active placement");
         }
@@ -1497,7 +1867,8 @@ static int test_layer_replicas(size_t seed, const std::vector<std::string> & rpc
         if (!ctx.migrate_layers_async_commit(request_id)) {
             throw std::runtime_error("async migration commit was unexpectedly stale");
         }
-        pp_append(result, pp_decode_tokens(ctx, {tokens.begin() + 6, tokens.end()}, 6));
+        const int continuation = prepared_transfer ? 7 : 6;
+        pp_append(result, pp_decode_tokens(ctx, {tokens.begin() + continuation, tokens.end()}, continuation));
         if (result != expected) {
             throw std::runtime_error("async migration changed logits");
         }
@@ -1814,17 +2185,539 @@ static int test_layer_replicas(size_t seed, const std::vector<std::string> & rpc
     return 0;
 }
 
-static int test_qwen35moe_layer_migration(const std::string & model_path, size_t seed, bool low_vram, bool replay_acceptance, bool replay_costs) {
-    std::vector<ggml_backend_dev_t> devices;
-    for (size_t i = 0; i < ggml_backend_dev_count() && devices.size() < 2; ++i) {
-        auto * dev = ggml_backend_dev_get(i);
-        if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-            devices.push_back(dev);
+static int pp_stage1_trials(llama_model & model, llama_context_params params,
+        const std::vector<ggml_backend_dev_t> & devices, int32_t first, int32_t end, size_t seed, int measured_tokens, int64_t threshold_us) {
+    const int warmup = 8;
+    const int trigger = 40;
+    const int count = warmup + measured_tokens;
+    params.n_ctx = ((count + 255) / 256) * 256;
+    const auto tokens = get_tokens(count, model.vocab.n_tokens(), seed);
+    std::vector<ggml_backend_dev_t> original;
+    for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+        original.push_back(model.dev_layer(il));
+        printf("PP STAGE1 layer=%u device=%s\n", il, ggml_backend_dev_name(original.back()));
+    }
+    auto alternative = original;
+    for (int32_t il = first; il < end; ++il) {
+        alternative[il] = devices[1];
+    }
+    std::vector<float> reference;
+    {
+        llama_context ctx(model, params, original);
+        reference = pp_decode_tokens(ctx, tokens);
+    }
+    const char * names[] = {"original", "alternative", "migrate"};
+    for (int round = 0; round < 3; ++round) {
+        for (int order = 0; order < 3; ++order) {
+            const int mode = (order + round) % 3;
+            const int64_t context_start = ggml_time_us();
+            llama_context ctx(model, params, mode == 1 ? alternative : original);
+            const int64_t context_us = ggml_time_us() - context_start;
+            const int64_t prefix_start = ggml_time_us();
+            auto actual = pp_decode_tokens(ctx, {tokens.begin(), tokens.begin() + warmup});
+            const int64_t prefix_us = ggml_time_us() - prefix_start;
+            actual.reserve(reference.size());
+            std::vector<int64_t> elapsed;
+            std::vector<int64_t> gaps;
+            elapsed.reserve(count - warmup);
+            gaps.reserve(count - warmup);
+            int64_t migration_us = 0;
+            size_t state_bytes = 0;
+            int switch_pos = -1;
+            const int64_t start = ggml_time_us();
+            for (int pos = warmup; pos < count; ++pos) {
+                const int64_t step_start = ggml_time_us();
+                bool should_migrate = pos == trigger;
+                if (threshold_us > 0) {
+                    int64_t recent_us = 0;
+                    if (gaps.size() >= 8) {
+                        for (size_t i = gaps.size() - 8; i < gaps.size(); ++i) {
+                            recent_us += gaps[i];
+                        }
+                    }
+                    should_migrate = gaps.size() >= 8 && recent_us > 8 * threshold_us;
+                }
+                if (mode == 2 && switch_pos < 0 && should_migrate) {
+                    switch_pos = pos;
+                    const int64_t migration_start = ggml_time_us();
+                    ctx.migrate_layers_sync(first, end, devices[1]);
+                    migration_us = ggml_time_us() - migration_start;
+                    const auto & stats = ctx.get_last_layer_migration_stats();
+                    state_bytes = stats.kv_bytes + stats.recurrent_bytes;
+                }
+                pp_append(actual, pp_decode_tokens(ctx, {tokens[pos]}, pos, &elapsed));
+                gaps.push_back(ggml_time_us() - step_start);
+            }
+            const int64_t total_us = ggml_time_us() - start;
+            const auto diff = pp_compare_logits(reference, actual);
+            const auto timing = pp_summarize(elapsed);
+            for (int32_t il = first; il < end; ++il) {
+                if (ctx.get_layer_device(il) != (mode == 1 || switch_pos >= 0 ? devices[1] : original[il])) {
+                    throw std::runtime_error("stage1 placement mismatch");
+                }
+            }
+            printf("PP STAGE1 round=%d mode=%s first=%d end=%d warmup=%d trigger=%d measured=%zu context_us=%" PRId64 " prefix_us=%" PRId64 " total_us=%" PRId64 " migration_us=%" PRId64 " state_bytes=%zu p50_us=%" PRId64 " p95_us=%" PRId64 " max_abs=%.9g max_rel=%.9g\n",
+                    round, names[mode], first, end, warmup, trigger, elapsed.size(), context_us, prefix_us, total_us, migration_us,
+                    state_bytes, timing.median, timing.p95, diff.first, diff.second);
+            printf("PP STAGE1 POLICY round=%d mode=%s threshold_us=%" PRId64 " switch_pos=%d\n",
+                    round, names[mode], threshold_us, switch_pos);
+            for (size_t i = 0; i < elapsed.size(); ++i) {
+                printf("PP STAGE1 TOKEN round=%d mode=%s pos=%zu decode_us=%" PRId64 " gap_us=%" PRId64 "\n",
+                        round, names[mode], i + warmup, elapsed[i],
+                        gaps[i]);
+            }
+            fflush(stdout);
         }
     }
+    printf("PP STAGE1 acceptance: 3 rounds x 3 layouts, fixed-token logits and placement verified\n");
+    return 0;
+}
+
+struct pp_async_options {
+    bool enabled = false;
+    bool matrix = false;
+    bool study = false;
+    bool idle_warm = false;
+    bool prepare = false;
+    bool prepare_warm = false;
+    bool prepare_transfer = false;
+    bool prepare_replay = false;
+    int context = 256;
+    int prefix = 64;
+    int first = 19;
+    int end = 21;
+    int suffix = 128;
+    int idle_ms = 0;
+    int rounds = 3;
+    int chunk_bytes = 65536;
+};
+
+static int pp_async_trials(llama_model & model, llama_context_params params,
+        const std::vector<ggml_backend_dev_t> & devices, size_t seed, const pp_async_options & options) {
+    params.n_ctx = options.context;
+    const auto tokens = get_tokens(options.prefix + options.suffix, model.vocab.n_tokens(), seed);
+    std::vector<ggml_backend_dev_t> original;
+    for (uint32_t il = 0; il < model.hparams.n_layer(); ++il) {
+        const auto assigned = model.dev_layer(il);
+        const bool selected = assigned == devices[0] || assigned == devices[1];
+        original.push_back(selected ? (int(il) < options.end ? devices[0] : devices[1]) : assigned);
+    }
+    std::vector<float> expected;
+    const bool compare_gdn = std::getenv("LLAMA_PP_GDN_COMPARE") != nullptr;
+    const bool compare_gdn_gpu = std::getenv("LLAMA_PP_GDN_COMPARE_GPU") != nullptr;
+    const bool gpu_only_gdn = std::getenv("LLAMA_PP_GDN_GPU_ONLY") != nullptr;
+    const char * pause_after_env = std::getenv("LLAMA_PP_GDN_DEBUG_PAUSE_AFTER");
+    const int pause_after = pause_after_env ? std::atoi(pause_after_env) : 4;
+    if (std::getenv("LLAMA_PP_GDN_DEBUG_PAUSE_MS") && (pause_after <= 0 || pause_after >= options.suffix)) {
+        throw std::invalid_argument("invalid GDN debug pause position");
+    }
+    if (const char * hold = std::getenv("LLAMA_PP_HOLD_TRANSFER_TOKENS")) {
+        printf("PP EXPERIMENT artificial_hold_tokens=%s\n", hold);
+    }
+    if ((compare_gdn && std::getenv("LLAMA_PP_GDN_MIGRATION")) ||
+            (compare_gdn_gpu && (!compare_gdn || std::getenv("LLAMA_PP_GDN_GPU_APPLY"))) ||
+            (gpu_only_gdn && (!compare_gdn || compare_gdn_gpu || !std::getenv("LLAMA_PP_GDN_GPU_BUILD")))) {
+        throw std::invalid_argument("GDN comparison must not enable GDN for every asynchronous run");
+    }
+    const char * names[] = {"fixed", "sync", "async", "gdn", "gdn-gpu"};
+    const int n_modes = compare_gdn_gpu ? 5 : compare_gdn ? 4 : 3;
+    for (int round = 0; round < options.rounds; ++round) {
+        for (int order = 0; order < n_modes; ++order) {
+            const int selected = (order + round) % n_modes;
+            const int mode = gpu_only_gdn && selected == 3 ? 4 : selected;
+            const bool gdn_mode = mode >= 3 || (mode == 2 && std::getenv("LLAMA_PP_GDN_MIGRATION"));
+            if (std::getenv("LLAMA_PP_MOE_TRACE_POS")) {
+                printf("PP MOE MODE round=%d mode=%s\n", round, names[mode]);
+                fflush(stdout);
+            }
+            const int64_t context_start = ggml_time_us();
+            llama_context ctx(model, params, original);
+            const int64_t context_us = ggml_time_us() - context_start;
+            int64_t candidate_prepare_us = 0;
+            size_t candidate_compute_bytes = 0;
+            if (options.prepare && mode != 0) {
+                const int64_t start = ggml_time_us();
+                candidate_compute_bytes = ctx.prepare_layer_migration_candidate(options.first, options.end, devices[1],
+                        options.prepare_warm ? options.prefix : -1, options.prepare_transfer && mode >= 2, options.prepare_replay && mode >= 2, gdn_mode);
+                candidate_prepare_us = ggml_time_us() - start;
+            }
+            const int64_t prefix_start = ggml_time_us();
+            for (int pos = 0; pos < options.prefix; ++pos) {
+                pp_decode_tokens(ctx, {tokens[pos]}, pos);
+            }
+            const int64_t prefix_us = ggml_time_us() - prefix_start;
+            struct sample {
+                int64_t decode_us;
+                int64_t gap_us;
+                llama_layer_migration_progress progress;
+                llama_decode_graph_stats graph;
+            };
+            std::vector<sample> samples;
+            samples.reserve(options.suffix);
+            std::vector<float> actual;
+            actual.reserve(size_t(options.suffix) * model.vocab.n_tokens());
+            uint64_t id = 0;
+            bool committed = false;
+            int commit_pos = -1;
+            int64_t begin_us = 0;
+            int64_t commit_us = 0;
+            int64_t direct_fence_us = 0;
+            int64_t warmup_us = 0;
+            bool warmed = false;
+            int64_t caught_us = -1;
+            int64_t migration_start = 0;
+            int64_t debug_pause_start = 0;
+            int64_t ready_after_debug_pause_us = -1;
+            int64_t progress_wait_us = 0;
+            const bool trace_progress = std::getenv("LLAMA_PP_PROGRESS_TRACE") != nullptr;
+            auto try_commit = [&](int pos, bool in_idle) {
+                if (mode < 2 || committed || !id) {
+                    return;
+                }
+                const auto before = trace_progress ? ctx.get_layer_migration_progress(id) : llama_layer_migration_progress{};
+                const int64_t progress_start = trace_progress ? ggml_time_us() : 0;
+                bool ready = ctx.progress_layer_migration(id);
+                const char * wait_env = gdn_mode && !in_idle && pos > options.prefix ? std::getenv("LLAMA_PP_GDN_PROGRESS_WAIT_US") : nullptr;
+                if (!ready && wait_env) {
+                    const int64_t wait_start = ggml_time_us();
+                    const int64_t deadline = wait_start + std::max(0, std::atoi(wait_env));
+                    while (!ready && ggml_time_us() < deadline) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                        ready = ctx.progress_layer_migration(id);
+                    }
+                    progress_wait_us += ggml_time_us() - wait_start;
+                }
+                if (trace_progress) {
+                    const auto after = ctx.get_layer_migration_progress(id);
+                    printf("PP PROGRESS round=%d mode=%s pos=%d idle=%d before_active=%" PRIu64 " before_candidate=%" PRIu64 " before_queued=%zu before_inflight=%zu after_active=%" PRIu64 " after_candidate=%" PRIu64 " after_queued=%zu after_inflight=%zu ready=%d elapsed_us=%" PRId64 "\n",
+                            round, names[mode], pos, in_idle, before.active_frontier, before.candidate_frontier, before.queued_tokens, before.inflight_tokens,
+                            after.active_frontier, after.candidate_frontier, after.queued_tokens, after.inflight_tokens, ready, ggml_time_us() - progress_start);
+                }
+                if (!ready) {
+                    return;
+                }
+                if (options.idle_warm && !warmed) {
+                    if (!in_idle) {
+                        return;
+                    }
+                    const int64_t warm_start = ggml_time_us();
+                    warmed = ctx.warmup_layer_migration_candidate(id, 2);
+                    warmup_us += ggml_time_us() - warm_start;
+                    if (!warmed) {
+                        throw std::runtime_error("idle candidate warmup failed");
+                    }
+                }
+                auto * check_memory = std::getenv("LLAMA_PP_STATE_CHECK") ? dynamic_cast<llama_memory_hybrid *>(ctx.get_memory()) : nullptr;
+                const auto source_state = check_memory ? pp_layer_state_bytes(*check_memory, options.first, options.end) : std::vector<std::vector<uint8_t>>{};
+                const int64_t start = ggml_time_us();
+                committed = ctx.migrate_layers_async_commit(id);
+                commit_us += ggml_time_us() - start;
+                if (committed) {
+                    commit_pos = pos;
+                    caught_us = ggml_time_us() - migration_start;
+                    if (debug_pause_start) {
+                        ready_after_debug_pause_us = ggml_time_us() - debug_pause_start;
+                    }
+                    if (check_memory) {
+                        const auto target_state = pp_layer_state_bytes(*check_memory, options.first, options.end);
+                        std::vector<ggml_tensor *> state_tensors;
+                        for (int il = options.first; il < options.end; ++il) {
+                            const auto tensors = check_memory->layer_state_tensors(il);
+                            state_tensors.insert(state_tensors.end(), tensors.begin(), tensors.end());
+                        }
+                        for (size_t tensor = 0; tensor < source_state.size(); ++tensor) {
+                            size_t count = 0;
+                            size_t first_diff = source_state[tensor].size();
+                            for (size_t byte = 0; byte < source_state[tensor].size(); ++byte) {
+                                if (source_state[tensor][byte] != target_state.at(tensor).at(byte)) {
+                                    first_diff = std::min(first_diff, byte);
+                                    ++count;
+                                }
+                            }
+                            double max_abs = 0;
+                            double max_value = 0;
+                            double squared_error = 0;
+                            double squared_reference = 0;
+                            if (state_tensors.at(tensor)->type == GGML_TYPE_F32) {
+                                for (size_t byte = 0; byte < source_state[tensor].size(); byte += sizeof(float)) {
+                                    float source, target;
+                                    memcpy(&source, source_state[tensor].data() + byte, sizeof(float));
+                                    memcpy(&target, target_state[tensor].data() + byte, sizeof(float));
+                                    max_abs = std::max(max_abs, std::abs(double(source) - target));
+                                    max_value = std::max(max_value, std::abs(double(source)));
+                                    squared_error += (double(source) - target) * (double(source) - target);
+                                    squared_reference += double(source) * source;
+                                }
+                            }
+                            const double relative_l2 = state_tensors.at(tensor)->type == GGML_TYPE_F32 ? std::sqrt(squared_error / std::max(squared_reference, 1e-30)) : -1.0;
+                            printf("PP STATE pos=%d tensor=%zu bytes=%zu differing=%zu first=%zu max_abs=%.9g max_value=%.9g relative_l2=%.9g\n",
+                                    pos, tensor, source_state[tensor].size(), count, first_diff, max_abs, max_value, relative_l2);
+                        }
+                        fflush(stdout);
+                    }
+                }
+            };
+            const int64_t total_start = ggml_time_us();
+            for (int pos = options.prefix; pos < int(tokens.size()); ++pos) {
+                const int64_t step_start = ggml_time_us();
+                const char * gdn_pause = std::getenv("LLAMA_PP_GDN_DEBUG_PAUSE_MS");
+                if (gdn_pause && pos == options.prefix + pause_after) {
+                    debug_pause_start = ggml_time_us();
+                    const int64_t deadline = debug_pause_start + 1000LL * std::max(0, std::atoi(gdn_pause));
+                    while (ggml_time_us() < deadline) {
+                        try_commit(pos, true);
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+                if (pos == options.prefix) {
+                    migration_start = step_start;
+                    if (mode == 1) {
+                        auto * check_memory = std::getenv("LLAMA_PP_STATE_CHECK") ? dynamic_cast<llama_memory_hybrid *>(ctx.get_memory()) : nullptr;
+                        const auto source_state = check_memory ? pp_layer_state_bytes(*check_memory, options.first, options.end) : std::vector<std::vector<uint8_t>>{};
+                        if (options.idle_warm) {
+                            const auto sync_id = ctx.migrate_layers_async_begin(options.first, options.end, devices[1]);
+                            const int64_t warm_start = ggml_time_us();
+                            if (!ctx.warmup_layer_migration_candidate(sync_id, 2)) {
+                                throw std::runtime_error("synchronous idle warmup failed");
+                            }
+                            warmup_us = ggml_time_us() - warm_start;
+                            if (!ctx.migrate_layers_async_commit(sync_id)) {
+                                throw std::runtime_error("synchronous idle commit failed");
+                            }
+                        } else {
+                            ctx.migrate_layers_sync(options.first, options.end, devices[1]);
+                        }
+                        if (std::getenv("LLAMA_PP_DIRECT_FENCE")) {
+                            auto * memory = dynamic_cast<llama_memory_hybrid *>(ctx.get_memory());
+                            if (!memory) {
+                                throw std::runtime_error("direct transfer fence requires hybrid memory");
+                            }
+                            const int64_t start = ggml_time_us();
+                            for (int il = options.first; il < options.end; ++il) {
+                                for (auto * tensor : memory->layer_state_tensors(il)) {
+                                    uint8_t byte;
+                                    ggml_backend_tensor_get(tensor, &byte, 0, 1);
+                                }
+                            }
+                            direct_fence_us = ggml_time_us() - start;
+                        }
+                        if (check_memory) {
+                            const auto target_state = pp_layer_state_bytes(*check_memory, options.first, options.end);
+                            const bool exact = source_state == target_state;
+                            printf("PP DIRECT STATE pos=%d tensors=%zu exact=%d\n", pos, source_state.size(), exact);
+                            if (!exact || source_state.empty()) {
+                                throw std::runtime_error("direct migration state mismatch");
+                            }
+                        }
+                        committed = true;
+                        commit_pos = pos;
+                    } else if (mode >= 2) {
+                        id = ctx.migrate_layers_async_begin(options.first, options.end, devices[1],
+                                options.chunk_bytes, options.suffix + 1, gdn_mode, mode == 4);
+                    }
+                    begin_us = mode ? ggml_time_us() - step_start : 0;
+                    const int64_t deadline = step_start + int64_t(options.idle_ms) * 1000;
+                    while (ggml_time_us() < deadline) {
+                        try_commit(pos, true);
+                        const auto remaining = deadline - ggml_time_us();
+                        if (remaining > 0) {
+                            std::this_thread::sleep_for(std::chrono::microseconds(std::min<int64_t>(1000, remaining)));
+                        }
+                    }
+                }
+                try_commit(pos, false);
+                std::vector<int64_t> decode;
+                pp_append(actual, pp_decode_tokens(ctx, {tokens[pos]}, pos, &decode));
+                const int64_t gap = ggml_time_us() - step_start;
+                const auto progress = id && !committed ? ctx.get_layer_migration_progress(id) : llama_layer_migration_progress{};
+                if (id && !committed && !progress.valid) {
+                    throw std::runtime_error("asynchronous migration journal became invalid");
+                }
+                samples.push_back({decode.at(0), gap, progress, ctx.get_last_decode_graph_stats()});
+            }
+            const int64_t total_us = ggml_time_us() - total_start;
+            const auto stats = ctx.get_last_layer_migration_stats();
+            if (id && !committed) {
+                ctx.migrate_layers_async_cancel(id);
+            }
+            if (expected.empty()) {
+                expected = actual;
+            }
+            printf("PP PREPARE round=%d mode=%s enabled=%d warm=%d prepare_us=%" PRId64 " compute_bytes=%zu reserve_calls=%u reserve_us=%" PRId64 " synchronize_us=%" PRId64 " prepared_checkpoint=%d transfer_launch_us=%" PRId64 " prepared_replay=%d\n",
+                    round, names[mode], options.prepare, options.prepare_warm, candidate_prepare_us, candidate_compute_bytes,
+                    stats.reserve_calls, stats.reserve_us, stats.synchronize_us, stats.prepared_checkpoint, stats.transfer_launch_us, stats.prepared_replay);
+            if (options.prepare && mode != 0 && stats.reserve_calls != 0) {
+                throw std::runtime_error("prepared migration repeated candidate reserve");
+            }
+            if (options.prepare_transfer && mode >= 2 && !stats.prepared_checkpoint) {
+                throw std::runtime_error("prepared checkpoint was not reused");
+            }
+            if (options.prepare_replay && mode >= 2 && !stats.prepared_replay) {
+                throw std::runtime_error("prepared replay runtime was not reused");
+            }
+            printf("PP ASYNC CHECK round=%d mode=%s commit_pos=%d vocab=%u replay_tokens=%zu replay_batches=%zu early_capture=%zu\n",
+                    round, names[mode], commit_pos, model.vocab.n_tokens(), stats.replay_tokens, stats.replay_batches, stats.early_capture_tokens);
+            printf("PP CATCH COST round=%d mode=%s incremental_work_us=%" PRId64 " journal_us=%" PRId64 " ready_after_debug_pause_us=%" PRId64 "\n",
+                    round, names[mode], stats.replay_us, stats.journal_us, ready_after_debug_pause_us);
+            if (std::getenv("LLAMA_PP_GDN_PROGRESS_WAIT_US") && gdn_mode) {
+                printf("PP GDN WAIT round=%d mode=%s progress_wait_us=%" PRId64 "\n", round, names[mode], progress_wait_us);
+            }
+            if (mode == 1 && std::getenv("LLAMA_PP_DIRECT_FENCE")) {
+                printf("PP DIRECT FENCE round=%d fence_us=%" PRId64 " begin_including_fence_us=%" PRId64 "\n",
+                        round, direct_fence_us, begin_us);
+            }
+            if (gdn_mode) {
+                printf("PP GDN MIGRATION round=%d mode=%s input_bytes=%zu target_bytes=%zu operator_bytes=%zu build_device_bytes=%zu chained_batches=%zu build_us=%" PRId64 " apply_us=%" PRId64 "\n",
+                        round, names[mode], stats.gdn_input_bytes, stats.gdn_target_bytes, stats.gdn_operator_bytes, stats.gdn_build_device_bytes, stats.gdn_chained_batches, stats.gdn_build_us, stats.gdn_apply_us);
+                printf("PP GDN ASYNC round=%d mode=%s reads=%zu chained=%zu waits=%zu wait_us=%" PRId64 "\n",
+                        round, names[mode], stats.gdn_async_reads, stats.gdn_async_chained, stats.gdn_async_waits, stats.gdn_async_wait_us);
+                if (std::getenv("LLAMA_PP_GDN_CAPTURE_PROFILE")) {
+                    printf("PP GDN CAPTURE round=%d mode=%s key_us=%" PRId64 " key_calls=%zu value_us=%" PRId64 " value_calls=%zu gate_us=%" PRId64 " gate_calls=%zu beta_us=%" PRId64 " beta_calls=%zu conv_us=%" PRId64 " conv_calls=%zu\n",
+                            round, names[mode], stats.gdn_capture_us[0], stats.gdn_capture_calls[0], stats.gdn_capture_us[1], stats.gdn_capture_calls[1],
+                            stats.gdn_capture_us[2], stats.gdn_capture_calls[2], stats.gdn_capture_us[3], stats.gdn_capture_calls[3],
+                            stats.gdn_conv_capture_us, stats.gdn_conv_capture_calls);
+                }
+            }
+            fflush(stdout);
+            const auto diff = pp_compare_logits(expected, actual, 1e-4, 1e-4, !gdn_mode);
+            if (gdn_mode) {
+                size_t mismatch = 0, top1_matches = 0;
+                double norm = 0.0, squared = 0.0;
+                const size_t vocab = model.vocab.n_tokens();
+                const bool log_tokens = std::getenv("LLAMA_PP_GDN_LOGIT_PROFILE") != nullptr;
+                for (size_t pos = 0; pos < actual.size() / vocab; ++pos) {
+                    size_t ref_top = 0, got_top = 0;
+                    size_t token_mismatch = 0;
+                    double token_norm = 0.0, token_squared = 0.0, token_max_abs = 0.0;
+                    for (size_t i = 0; i < vocab; ++i) {
+                        const size_t idx = pos * vocab + i;
+                        const double delta = double(actual[idx]) - expected[idx];
+                        squared += delta * delta;
+                        norm += double(expected[idx]) * expected[idx];
+                        mismatch += std::abs(delta) > 1e-4 + 1e-4 * std::abs(double(expected[idx]));
+                        if (log_tokens) {
+                            token_norm += double(expected[idx]) * expected[idx];
+                            token_squared += delta * delta;
+                            token_max_abs = std::max(token_max_abs, std::abs(delta));
+                            token_mismatch += std::abs(delta) > 1e-4 + 1e-4 * std::abs(double(expected[idx]));
+                        }
+                        if (expected[idx] > expected[pos * vocab + ref_top]) ref_top = i;
+                        if (actual[idx] > actual[pos * vocab + got_top]) got_top = i;
+                    }
+                    top1_matches += ref_top == got_top;
+                    if (log_tokens) {
+                        printf("PP GDN LOGIT TOKEN round=%d mode=%s pos=%zu after_commit=%d mismatch=%zu max_abs=%.9g relative_l2=%.9g top1_match=%d\n",
+                                round, names[mode], options.prefix + pos, committed && int(options.prefix + pos) >= commit_pos,
+                                token_mismatch, token_max_abs, std::sqrt(token_squared / std::max(token_norm, 1e-30)), ref_top == got_top);
+                    }
+                }
+                printf("PP GDN ACCURACY round=%d mode=%s committed=%d mismatched_logits=%zu relative_l2=%.9g top1_matches=%zu compared_tokens=%zu\n",
+                        round, names[mode], committed, mismatch, std::sqrt(squared / std::max(norm, 1e-30)), top1_matches, actual.size() / vocab);
+            }
+            for (int il = 0; il < int(original.size()); ++il) {
+                const auto target = committed && il >= options.first && il < options.end ? devices[1] : original[il];
+                if (ctx.get_layer_device(il) != target) {
+                    throw std::runtime_error("asynchronous trial placement mismatch");
+                }
+            }
+            printf("PP ASYNC round=%d mode=%s ctx=%d prefix=%d suffix=%d first=%d end=%d idle_ms=%d chunk=%d idle_warm=%d warmup_us=%" PRId64 " committed=%d commit_pos=%d catch_tokens=%d caught_us=%" PRId64 " context_us=%" PRId64 " prefix_us=%" PRId64 " total_us=%" PRId64 " begin_us=%" PRId64 " snapshot_us=%" PRId64 " commit_us=%" PRId64 " kv_bytes=%zu kv_valid_bytes=%zu recurrent_bytes=%zu replay_tokens=%zu replay_batches=%zu replay_fences=%zu during_transfer=%zu during_replay=%zu early_capture=%zu max_abs=%.9g max_rel=%.9g\n",
+                    round, names[mode], options.context, options.prefix, options.suffix, options.first, options.end,
+                    options.idle_ms, options.chunk_bytes, options.idle_warm, warmup_us, committed, commit_pos, commit_pos < 0 ? -1 : commit_pos - options.prefix,
+                    caught_us, context_us, prefix_us, total_us, begin_us, stats.snapshot_us, commit_us,
+                    stats.kv_bytes, stats.kv_valid_bytes, stats.recurrent_bytes, stats.replay_tokens, stats.replay_batches, stats.replay_fences,
+                    stats.foreground_tokens_during_transfer, stats.foreground_tokens_during_replay, stats.early_capture_tokens, diff.first, diff.second);
+            for (size_t i = 0; i < samples.size(); ++i) {
+                const auto & row = samples[i];
+                printf("PP ASYNC TOKEN round=%d mode=%s pos=%zu decode_us=%" PRId64 " gap_us=%" PRId64 " valid=%d transfer_ready=%d active=%" PRIu64 " candidate=%" PRIu64 " queued=%zu inflight=%zu reused=%d parameters=%d\n",
+                        round, names[mode], options.prefix + i, row.decode_us, row.gap_us, row.progress.valid,
+                        row.progress.transfer_ready, row.progress.active_frontier, row.progress.candidate_frontier,
+                        row.progress.queued_tokens, row.progress.inflight_tokens, row.graph.reused, row.graph.parameters_match);
+                if (std::getenv("LLAMA_PP_PROFILE")) {
+                    printf("PP GRAPH TOKEN round=%d mode=%s pos=%zu reused=%d parameters=%d build_us=%" PRId64 " allocate_us=%" PRId64 " inputs_us=%" PRId64 " submit_us=%" PRId64 "\n",
+                            round, names[mode], options.prefix + i, row.graph.reused, row.graph.parameters_match,
+                            row.graph.build_us, row.graph.allocate_us, row.graph.inputs_us, row.graph.submit_us);
+                }
+            }
+            fflush(stdout);
+        }
+    }
+    printf("PP ASYNC complete: %d rounds, %d modes, placement checked; inspect accuracy and commit records\n", options.rounds, n_modes);
+    return 0;
+}
+
+static int pp_async_matrix(llama_model & model, llama_context_params params,
+        const std::vector<ggml_backend_dev_t> & devices, size_t seed, const pp_async_options & options,
+        int full_layer, int boundary) {
+    struct interval { const char * name; int first; int end; };
+    const interval intervals[] = {
+        {"full", full_layer, full_layer + 1}, {"linear", full_layer + 1, boundary},
+        {"linear2", full_layer - 2, full_layer}, {"mixed2", full_layer, boundary},
+        {"mixed4", full_layer - 2, boundary},
+    };
+    int completed = 0;
+    const auto run = [&](int context, int prefix, const interval & layers, bool idle) {
+        auto current = options;
+        current.matrix = false;
+        current.context = context;
+        current.prefix = prefix;
+        current.first = layers.first;
+        current.end = layers.end;
+        current.idle_ms = idle ? 2000 : 0;
+        current.idle_warm = idle;
+        const char * cache = std::getenv("GGML_RPC_GRAPH_CACHE");
+        const bool cached = cache && std::atoi(cache) != 0;
+        const std::string study_tag = cached ? "study-cache-c" : options.prepare_warm ? "study-warm-c" : options.prepare ? "study-reserve-c" : "study-current-c";
+        const std::string tag = std::string(options.study ? study_tag : options.idle_warm ? "matrix-v3-c" : "matrix-v2-c") + std::to_string(context) + "-p" + std::to_string(prefix) +
+                (idle ? "-idle-" : "-") + layers.name;
+        printf("PP ASYNC CASE tag=%s\n", tag.c_str());
+        fflush(stdout);
+        pp_async_trials(model, params, devices, seed, current);
+        printf("PP ASYNC CASE END tag=%s\n", tag.c_str());
+        fflush(stdout);
+        ++completed;
+    };
+    if (options.study) {
+        run(1024, 256, intervals[3], false);
+        run(4096, 1024, intervals[3], false);
+        const char * cache = std::getenv("GGML_RPC_GRAPH_CACHE");
+        if (options.prepare_warm && cache && std::atoi(cache) != 0) {
+            run(1024, 256, intervals[1], false);
+            run(4096, 1024, intervals[4], false);
+            run(1024, 253, intervals[3], false);
+        }
+        printf("PP ASYNC MATRIX acceptance: %d cases\n", completed);
+        return 0;
+    }
+    if (!options.idle_warm) {
+        for (const auto & config : {std::make_pair(256, 64), std::make_pair(1024, 256), std::make_pair(4096, 1024)}) {
+            for (const auto & layers : intervals) {
+                run(config.first, config.second, layers, false);
+            }
+        }
+        for (const int context : {1024, 4096}) {
+            run(context, 64, intervals[0], false);
+        }
+    }
+    for (const auto & config : {std::make_pair(256, 64), std::make_pair(1024, 256), std::make_pair(4096, 1024)}) {
+        run(config.first, config.second, intervals[3], true);
+    }
+    printf("PP ASYNC MATRIX acceptance: %d cases\n", completed);
+    return 0;
+}
+
+static int test_qwen35moe_layer_migration(const std::string & model_path, size_t seed, bool low_vram, bool replay_acceptance, bool replay_costs, bool stage1, int stage1_tokens, int64_t stage1_threshold_us, const pp_async_options & async_options,
+        const std::vector<std::string> & rpc_endpoints, const std::vector<float> & rpc_split) {
+    const auto devices = pp_devices(rpc_endpoints);
     if (devices.size() < 2) {
         fprintf(stderr, "SKIP: Qwen35MoE PP model test requires two GPU devices\n");
         return 77;
+    }
+    if (devices.size() > 2) {
+        for (auto * dev : devices) {
+            if (ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                throw std::runtime_error("multi-device PP requires GPU RPC devices");
+            }
+        }
     }
 
     std::vector<ggml_backend_dev_t> model_devices;
@@ -1842,9 +2735,17 @@ static int test_qwen35moe_layer_migration(const std::string & model_path, size_t
         tensor_split[0] = 82.0f;
         tensor_split[1] = 5.0f;
         tensor_split[2] = 13.0f;
+        if (const char * split = std::getenv("LLAMA_PP_LOW_VRAM_SPLIT")) {
+            if (sscanf(split, "%f,%f,%f", &tensor_split[0], &tensor_split[1], &tensor_split[2]) != 3 ||
+                    tensor_split[0] <= 0 || tensor_split[1] <= 0 || tensor_split[2] <= 0) {
+                throw std::invalid_argument("invalid low-VRAM CPU/source/target split");
+            }
+        }
+    } else if (!rpc_split.empty()) {
+        std::copy(rpc_split.begin(), rpc_split.end(), tensor_split.begin());
     } else {
-        tensor_split[0] = 1.0f;
-        tensor_split[1] = 1.0f;
+        tensor_split[0] = std::getenv("LLAMA_PP_GDN_FIXTURE_LAYERS6") ? 2.0f : 1.0f;
+        tensor_split[1] = std::getenv("LLAMA_PP_GDN_FIXTURE_LAYERS6") ? 3.0f : 1.0f;
     }
     auto params = llama_model_default_params();
     params.devices = model_devices.data();
@@ -1864,6 +2765,36 @@ static int test_qwen35moe_layer_migration(const std::string & model_path, size_t
     }
 
     const int32_t n_layer = model->hparams.n_layer();
+    if (devices.size() > 2) {
+        std::vector<size_t> layer_counts(devices.size(), 0);
+        for (int32_t il = 0; il < n_layer; ++il) {
+            const auto assigned = std::find(devices.begin(), devices.end(), model->dev_layer(il));
+            if (assigned == devices.end()) {
+                throw std::runtime_error("multi-device PP layer is not assigned to an RPC GPU");
+            }
+            ++layer_counts[assigned - devices.begin()];
+        }
+        for (size_t i = 0; i < devices.size(); ++i) {
+            if (layer_counts[i] == 0) {
+                throw std::runtime_error("multi-device PP requires at least one layer per RPC GPU");
+            }
+            size_t free = 0, total = 0;
+            ggml_backend_dev_memory(devices[i], &free, &total);
+            printf("PP DEVICE index=%zu endpoint=%s name=%s split=%.6g layers=%zu free_bytes=%zu total_bytes=%zu\n",
+                    i, rpc_endpoints[i].c_str(), ggml_backend_dev_name(devices[i]), rpc_split[i], layer_counts[i], free, total);
+        }
+        for (int32_t il = 0; il < n_layer; ++il) {
+            const std::string prefix = "blk." + std::to_string(il) + ".";
+            size_t logical_bytes = 0;
+            for (const auto & entry : model->tensors_by_name) {
+                if (entry.first.compare(0, prefix.size(), prefix) == 0) {
+                    logical_bytes += ggml_nbytes(entry.second);
+                }
+            }
+            printf("PP LAYER index=%d device=%s logical_weight_bytes=%zu\n", il,
+                    ggml_backend_dev_name(model->dev_layer(il)), logical_bytes);
+        }
+    }
     int32_t boundary = -1;
     for (int32_t il = 1; il < n_layer; ++il) {
         if (model->dev_layer(il - 1) == devices[0] && model->dev_layer(il) == devices[1]) {
@@ -1889,14 +2820,30 @@ static int test_qwen35moe_layer_migration(const std::string & model_path, size_t
         throw std::runtime_error("Qwen35MoE PP test requires adjacent full and recurrent layers at the PP boundary");
     }
 
+    std::vector<int32_t> replica_layers = {full_layer, recurrent_layer};
+    if (async_options.enabled) {
+        if (async_options.first < 0 || async_options.first >= async_options.end || async_options.end > boundary ||
+                model->dev_layer(async_options.first) != devices[0]) {
+            throw std::invalid_argument("async interval must end at or before the original PP boundary");
+        }
+        replica_layers.clear();
+        const int first_replica = async_options.matrix ? full_layer - 2 : std::min(full_layer, async_options.first);
+        if (async_options.matrix && (first_replica < 0 || !model->hparams.is_recr(first_replica) || !model->hparams.is_recr(first_replica + 1))) {
+            throw std::invalid_argument("async matrix requires two recurrent layers before the full-attention layer");
+        }
+        for (int il = first_replica; il < boundary; ++il) {
+            replica_layers.push_back(il);
+        }
+    }
     std::vector<int64_t> replica_us;
-    for (const int32_t il : {full_layer, recurrent_layer}) {
+    for (const int32_t il : replica_layers) {
         const int64_t start_us = ggml_time_us();
         model->prepare_layer_replica(il, devices[1]);
         replica_us.push_back(ggml_time_us() - start_us);
         const auto & replica = model->layer_on_device(il, devices[1]);
         const std::string prefix = "blk." + std::to_string(il) + ".";
         size_t n_checked = 0;
+        size_t replica_bytes = 0;
         bool checked_experts = false;
         for (const auto & entry : model->tensors_by_name) {
             if (entry.first.compare(0, prefix.size(), prefix) != 0) {
@@ -1910,6 +2857,7 @@ static int test_qwen35moe_layer_migration(const std::string & model_path, size_t
                 throw std::runtime_error("Qwen35MoE replica has the wrong storage, layout, or device");
             }
             std::vector<uint8_t> expected(ggml_nbytes(original));
+            replica_bytes += expected.size();
             std::vector<uint8_t> actual(expected.size());
             ggml_backend_tensor_get(original, expected.data(), 0, expected.size());
             ggml_backend_tensor_get(copied, actual.data(), 0, actual.size());
@@ -1923,6 +2871,10 @@ static int test_qwen35moe_layer_migration(const std::string & model_path, size_t
         }
         if (n_checked == 0 || !checked_experts) {
             throw std::runtime_error("Qwen35MoE replica did not cover expert weights");
+        }
+        if (devices.size() > 2) {
+            printf("PP REPLICA layer=%d target=%s logical_weight_bytes=%zu\n", il,
+                    ggml_backend_dev_name(devices[1]), replica_bytes);
         }
         printf("Qwen35MoE replica layer %d (%s): %zu tensors, preparation %.3f ms\n", il,
                 model->hparams.is_recr(il) ? "linear" : "full", n_checked, replica_us.back()/1000.0);
@@ -1938,6 +2890,24 @@ static int test_qwen35moe_layer_migration(const std::string & model_path, size_t
     cparams.n_threads_batch = 4;
     cparams.offload_kqv = true;
     cparams.no_perf = false;
+
+    if (std::getenv("LLAMA_PP_GDN_TRACE")) {
+        std::vector<ggml_backend_dev_t> placement;
+        for (int32_t il = 0; il < n_layer; ++il) {
+            placement.push_back(model->dev_layer(il));
+        }
+        return pp_gdn_trace_model(*model, seed, placement, recurrent_layer);
+    }
+
+    if (async_options.enabled) {
+        if (async_options.matrix) {
+            return pp_async_matrix(*model, cparams, devices, seed, async_options, full_layer, boundary);
+        }
+        return pp_async_trials(*model, cparams, devices, seed, async_options);
+    }
+    if (stage1) {
+        return pp_stage1_trials(*model, cparams, devices, full_layer, boundary, seed, stage1_tokens, stage1_threshold_us);
+    }
 
     const auto tokens = get_tokens(10, model->vocab.n_tokens(), seed);
     std::vector<float> expected;
@@ -2549,19 +3519,71 @@ int main(int argc, char ** argv) {
     bool pp_low_vram = false;
     bool pp_replay_acceptance = false;
     bool pp_replay_costs = false;
+    pp_async_options async_options;
+    bool pp_stage1 = false;
+    int pp_stage1_tokens = 128;
+    int64_t pp_stage1_threshold_us = 0;
     std::vector<std::string> pp_rpc_endpoints;
+    std::vector<float> pp_rpc_split;
+    bool pp_rpc_set = false;
+    bool pp_split_set = false;
 
     int verbosity = LOG_LEVEL_ERROR;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--pp-rpc") == 0) {
-            if (i + 2 >= argc || strcmp(argv[i + 1], argv[i + 2]) == 0) {
+            if (pp_rpc_set || i + 2 >= argc || strcmp(argv[i + 1], argv[i + 2]) == 0) {
                 fprintf(stderr, "--pp-rpc requires two distinct endpoints\n");
                 return 1;
             }
+            pp_rpc_set = true;
             pp_replicas = true;
             pp_rpc_endpoints = {argv[i + 1], argv[i + 2]};
             i += 2;
+            continue;
+        }
+        if (strcmp(argv[i], "--pp-rpc-list") == 0) {
+            if (pp_rpc_set || i + 1 >= argc) {
+                fprintf(stderr, "--pp-rpc-list requires one endpoint list\n");
+                return 1;
+            }
+            pp_rpc_set = true;
+            pp_rpc_endpoints = pp_csv_values(argv[++i]);
+            if (pp_rpc_endpoints.size() < 2 || pp_rpc_endpoints.size() > llama_max_devices()) {
+                fprintf(stderr, "--pp-rpc-list requires between 2 and %zu endpoints\n", llama_max_devices());
+                return 1;
+            }
+            for (size_t j = 0; j < pp_rpc_endpoints.size(); ++j) {
+                if (std::find(pp_rpc_endpoints.begin(), pp_rpc_endpoints.begin() + j, pp_rpc_endpoints[j]) != pp_rpc_endpoints.begin() + j) {
+                    fprintf(stderr, "--pp-rpc-list endpoints must be distinct\n");
+                    return 1;
+                }
+            }
+            pp_replicas = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--pp-split") == 0) {
+            if (pp_split_set || i + 1 >= argc) {
+                fprintf(stderr, "--pp-split requires one weight list\n");
+                return 1;
+            }
+            pp_split_set = true;
+            const auto values = pp_csv_values(argv[++i]);
+            double sum = 0;
+            for (const auto & value : values) {
+                char * end = nullptr;
+                const float weight = std::strtof(value.c_str(), &end);
+                if (end == value.c_str() || *end != '\0' || !std::isfinite(weight) || weight <= 0) {
+                    fprintf(stderr, "--pp-split weights must be finite and positive\n");
+                    return 1;
+                }
+                pp_rpc_split.push_back(weight);
+                sum += weight;
+            }
+            if (values.empty() || sum > std::numeric_limits<float>::max() / 2.0) {
+                fprintf(stderr, "invalid --pp-split weights\n");
+                return 1;
+            }
             continue;
         }
         if (strcmp(argv[i], "--pp-replicas") == 0) {
@@ -2574,6 +3596,89 @@ int main(int argc, char ** argv) {
                 return 1;
             }
             pp_model = argv[++i];
+            continue;
+        }
+        if (strcmp(argv[i], "--pp-stage1-threshold-us") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--pp-stage1-threshold-us requires a positive interval\n");
+                return 1;
+            }
+            pp_stage1_threshold_us = std::atoi(argv[++i]);
+            if (pp_stage1_threshold_us <= 0) {
+                return 1;
+            }
+            pp_stage1 = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--pp-async-prepare-replay") == 0) {
+            async_options.prepare = true;
+            async_options.prepare_warm = true;
+            async_options.prepare_transfer = true;
+            async_options.prepare_replay = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--pp-async-prepare-transfer") == 0) {
+            async_options.prepare = true;
+            async_options.prepare_transfer = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--pp-async-prepare-warm") == 0) {
+            async_options.prepare = true;
+            async_options.prepare_warm = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--pp-async-prepare") == 0) {
+            async_options.prepare = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--pp-async-idle-warm") == 0) {
+            async_options.idle_warm = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--pp-async-study") == 0) {
+            async_options.matrix = true;
+            async_options.study = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--pp-async-matrix") == 0) {
+            async_options.matrix = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--pp-async") == 0) {
+            if (i + 8 >= argc) {
+                fprintf(stderr, "--pp-async requires ctx prefix first end suffix idle_ms rounds chunk_bytes\n");
+                return 1;
+            }
+            async_options.enabled = true;
+            int * fields[] = {&async_options.context, &async_options.prefix, &async_options.first, &async_options.end,
+                &async_options.suffix, &async_options.idle_ms, &async_options.rounds, &async_options.chunk_bytes};
+            for (auto * field : fields) {
+                *field = std::atoi(argv[++i]);
+            }
+            if (async_options.context < 64 || async_options.context > 8192 || async_options.prefix < 1 ||
+                    async_options.suffix < 8 || int64_t(async_options.prefix) + async_options.suffix > async_options.context ||
+                    async_options.idle_ms < 0 || async_options.idle_ms > 10000 || async_options.rounds < 1 ||
+                    async_options.rounds > 10 || async_options.chunk_bytes < 1024 || async_options.chunk_bytes > 1048576) {
+                fprintf(stderr, "invalid async experiment parameters\n");
+                return 1;
+            }
+            continue;
+        }
+        if (strcmp(argv[i], "--pp-stage1-tokens") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "--pp-stage1-tokens requires a token count\n");
+                return 1;
+            }
+            pp_stage1_tokens = std::atoi(argv[++i]);
+            if (pp_stage1_tokens < 64 || pp_stage1_tokens > 2048) {
+                fprintf(stderr, "stage1 token count must be between 64 and 2048\n");
+                return 1;
+            }
+            pp_stage1 = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--pp-stage1") == 0) {
+            pp_stage1 = true;
             continue;
         }
         if (strcmp(argv[i], "--pp-low-vram") == 0) {
@@ -2630,19 +3735,36 @@ int main(int argc, char ** argv) {
             }
         }
     }
-    if ((pp_replay_acceptance || pp_replay_costs) && pp_model.empty()) {
-        fprintf(stderr, "--pp-replay-acceptance and --pp-replay-costs require --pp-model\n");
+    if ((pp_split_set && (!pp_rpc_set || pp_model.empty() || pp_low_vram || pp_rpc_split.size() != pp_rpc_endpoints.size())) ||
+            (pp_rpc_endpoints.size() > 2 && (!pp_split_set || pp_model.empty() || pp_low_vram || !async_options.enabled || async_options.matrix || async_options.study))) {
+        fprintf(stderr, "multi-device RPC requires --pp-model, --pp-async and one positive split per endpoint\n");
         return 1;
     }
-    if (pp_replay_acceptance && pp_replay_costs) {
-        fprintf(stderr, "run replay generation and cost acceptance separately\n");
+    if (async_options.matrix && (!async_options.enabled || async_options.suffix > 192)) {
+        fprintf(stderr, "--pp-async-matrix requires --pp-async with suffix <= 192\n");
+        return 1;
+    }
+    if (async_options.prepare && !async_options.enabled) {
+        fprintf(stderr, "candidate preparation requires --pp-async\n");
+        return 1;
+    }
+    if (async_options.idle_warm && (!async_options.enabled || async_options.idle_ms <= 0)) {
+        fprintf(stderr, "--pp-async-idle-warm requires --pp-async with a positive idle window\n");
+        return 1;
+    }
+    if ((pp_replay_acceptance || pp_replay_costs || pp_stage1 || async_options.enabled) && pp_model.empty()) {
+        fprintf(stderr, "--pp-replay-acceptance, --pp-replay-costs, --pp-stage1 and --pp-async require --pp-model\n");
+        return 1;
+    }
+    if (int(pp_replay_acceptance) + int(pp_replay_costs) + int(pp_stage1) + int(async_options.enabled) > 1) {
+        fprintf(stderr, "run generation, cost acceptance and stage1 trials separately\n");
         return 1;
     }
     printf("%s: using seed %zu\n", __func__, seed);
 
     try {
         if (!pp_model.empty()) {
-            return test_qwen35moe_layer_migration(pp_model, seed, pp_low_vram, pp_replay_acceptance, pp_replay_costs);
+            return test_qwen35moe_layer_migration(pp_model, seed, pp_low_vram, pp_replay_acceptance, pp_replay_costs, pp_stage1, pp_stage1_tokens, pp_stage1_threshold_us, async_options, pp_rpc_endpoints, pp_rpc_split);
         }
         if (pp_replicas) {
             return test_layer_replicas(seed, pp_rpc_endpoints);

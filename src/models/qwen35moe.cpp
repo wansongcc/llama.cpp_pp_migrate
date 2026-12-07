@@ -560,6 +560,45 @@ ggml_tensor * llama_model_qwen35moe::graph::build_layer_attn_linear(
 
     ggml_tensor * output = build_recurrent_attn(inp, ssm_states_all, q_conv, k_conv, v_conv, gate, beta, state, il);
 
+    if (capture_gdn_layer == il) {
+        GGML_ASSERT(n_seqs == 1 && n_seq_tokens == 1);
+        const int64_t state_start = conv_input->ne[0] - (conv_kernel_size - 1);
+        ggml_tensor * conv_last = ggml_view_3d(ctx0, conv_input, conv_kernel_size - 1, conv_channels, n_seqs,
+                conv_input->nb[1], conv_input->nb[2], ggml_row_size(conv_input->type, state_start));
+        ggml_tensor * parts[] = {k_conv, v_conv, gate, beta, conv_last};
+        ggml_tensor * packed = nullptr;
+        size_t total = 0;
+        for (size_t i = 0; i < 5; ++i) {
+            GGML_ASSERT(parts[i]->type == GGML_TYPE_F32);
+            res->gdn_capture_sizes[i] = ggml_nelements(parts[i]);
+            total += res->gdn_capture_sizes[i];
+        }
+        if (capture_gdn_copy) {
+            packed = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, total);
+            cb(packed, "gdn_capture", il);
+            size_t offset = 0;
+            for (size_t i = 0; i < 5; ++i) {
+                auto * view = ggml_view_1d(ctx0, packed, res->gdn_capture_sizes[i], offset * sizeof(float));
+                auto * copy = ggml_cpy(ctx0, parts[i], view);
+                cb(copy, "gdn_capture_copy", il);
+                ggml_build_forward_expand(gf, copy);
+                offset += res->gdn_capture_sizes[i];
+            }
+        } else {
+            for (size_t i = 0; i < 5; ++i) {
+                auto * contiguous = ggml_is_contiguous(parts[i]) ? parts[i] : ggml_cont(ctx0, parts[i]);
+                auto * flat = ggml_reshape_1d(ctx0, contiguous, ggml_nelements(contiguous));
+                packed = packed ? ggml_concat(ctx0, packed, flat, 0) : flat;
+            }
+            cb(packed, "gdn_capture", il);
+            ggml_build_forward_expand(gf, packed);
+        }
+        res->gdn_capture_dim = k_conv->ne[0];
+        res->gdn_capture_key_heads = k_conv->ne[1];
+        res->gdn_capture_value_heads = v_conv->ne[1];
+        res->t_gdn_capture = packed;
+    }
+
     // z: [head_dim, n_heads, n_tokens, n_seqs] -> [n_heads * n_tokens * n_seqs, head_dim]
     ggml_tensor * z_2d = ggml_reshape_4d(ctx0, z, head_v_dim, num_v_heads, n_seq_tokens, n_seqs);
 

@@ -8,11 +8,14 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-memory-hybrid.h"
+#include "llama-gdn-transition.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
 
+#include <array>
 #include <map>
+#include <future>
 #include <vector>
 
 struct llama_model;
@@ -45,22 +48,65 @@ struct llama_layer_migration_stats {
     size_t kv_bytes = 0;
     size_t kv_valid_bytes = 0;
     size_t recurrent_bytes = 0;
+    int64_t snapshot_us = 0;
+    int64_t transfer_launch_us = 0;
+    bool prepared_checkpoint = false;
+    bool prepared_replay = false;
     int64_t synchronize_us = 0;
     int64_t prepare_us = 0;
     int64_t copy_us = 0;
     int64_t switch_us = 0;
     int64_t reserve_us = 0;
+    uint32_t reserve_calls = 0;
     int64_t total_us = 0;
     size_t journal_bytes = 0;
     size_t journal_peak_bytes = 0;
     size_t replay_compute_bytes = 0;
     size_t replay_tokens = 0;
+    size_t replay_fences = 0;
+    size_t replay_batches = 0;
+    size_t early_capture_tokens = 0;
+    size_t gdn_input_bytes = 0;
+    size_t gdn_async_reads = 0;
+    size_t gdn_async_chained = 0;
+    size_t gdn_async_waits = 0;
+    int64_t gdn_async_wait_us = 0;
+    size_t gdn_operator_bytes = 0;
+    size_t gdn_target_bytes = 0;
+    size_t gdn_build_device_bytes = 0;
+    size_t gdn_chained_batches = 0;
+    int64_t gdn_build_us = 0;
+    int64_t gdn_apply_us = 0;
+    int64_t gdn_capture_us[4] = {};
+    size_t gdn_capture_calls[4] = {};
+    int64_t gdn_conv_capture_us = 0;
+    size_t gdn_conv_capture_calls = 0;
+    size_t foreground_tokens_during_replay = 0;
+    size_t foreground_tokens_during_transfer = 0;
     size_t replay_layer_tokens = 0;
     int64_t journal_us = 0;
     int64_t replay_us = 0;
     std::vector<int64_t> replay_step_us;
     size_t shadow_shared_bytes = 0;
     int64_t shadow_us = 0;
+};
+
+struct llama_layer_migration_progress {
+    bool valid = false;
+    bool transfer_ready = false;
+    uint64_t active_frontier = 0;
+    uint64_t candidate_frontier = 0;
+    size_t queued_tokens = 0;
+    size_t inflight_tokens = 0;
+};
+
+struct llama_decode_graph_stats {
+    bool reused = false;
+    bool parameters_match = false;
+    int64_t build_us = 0;
+    int64_t allocate_us = 0;
+    int64_t inputs_us = 0;
+    int64_t submit_us = 0;
 };
 
 struct llama_sched_reserve_stats {
@@ -103,7 +149,14 @@ struct llama_context {
     // Synchronous reference for the experimental layer migration path.
     void migrate_layers_sync(int32_t first, int32_t end, ggml_backend_dev_t destination, bool fail_after_switch = false);
 
-    uint64_t migrate_layers_async_begin(int32_t first, int32_t end, ggml_backend_dev_t destination);
+    size_t prepare_layer_migration_candidate(int32_t first, int32_t end, ggml_backend_dev_t destination, int64_t warmup_frontier = -1, bool prepare_transfer = false, bool prepare_replay = false, bool prepare_source_capture = false);
+    const llama_decode_graph_stats & get_last_decode_graph_stats() const;
+
+    uint64_t migrate_layers_async_begin(int32_t first, int32_t end, ggml_backend_dev_t destination,
+            size_t transfer_chunk_bytes = 0, size_t journal_capacity = 0, bool gdn_migration = false, bool gdn_target_gpu = false);
+    bool layer_migration_transfer_ready(uint64_t request_id);
+    bool progress_layer_migration(uint64_t request_id);
+    llama_layer_migration_progress get_layer_migration_progress(uint64_t request_id) const;
     bool migrate_layers_async_commit(uint64_t request_id, bool fail_after_switch = false);
     void migrate_layers_async_cancel(uint64_t request_id);
     bool enable_layer_migration_shadow(uint64_t request_id);
@@ -319,19 +372,29 @@ private:
         bool reserve_ready = false;
         bool graph_ready = false;
         bool sched_need_reserve = true;
+        int32_t capture_layer = -1;
+        int32_t prepared_gdn_layer = -1;
+        uint64_t prepared_source_view_generation = 0;
         int32_t replay_first = 0;
         int32_t replay_end = -1;
+        const std::vector<const llama_layer *> * graph_layers_override = nullptr;
 
+        std::vector<ggml_backend_ptr> replay_backends;
+        ggml_backend_t replay_cpu = nullptr;
         ggml_backend_sched_ptr sched;
         std::vector<size_t> backend_buf_exp_size;
         llm_graph_result_ptr gf_res_prev;
         llm_graph_result_ptr gf_res_reserve;
+        std::unique_ptr<llama_memory_transfer> prepared_transfer;
+        std::unique_ptr<placement_runtime> prepared_replay;
+        std::unique_ptr<placement_runtime> prepared_source_capture;
     };
 
     struct pending_migration {
         uint64_t request_id = 0;
         uint64_t source_generation = 0;
         uint64_t frontier = 0;
+        uint64_t checkpoint_frontier = 0;
         int32_t first = 0;
         int32_t end = 0;
         ggml_backend_dev_t source = nullptr;
@@ -341,18 +404,93 @@ private:
         int64_t total_start_us = 0;
         bool shadow_enabled = false;
         bool replay_enabled = false;
+        bool gdn_enabled = false;
+        bool gdn_capture_profile = false;
         bool journal_valid = true;
         size_t journal_capacity = 0;
         uint64_t source_view_generation = 0;
+        struct async_capture {
+            std::vector<float> packed;
+            std::array<size_t, 5> sizes;
+            size_t conv_bytes = 0;
+            bool compare = false;
+            std::vector<uint8_t> expected_conv;
+            std::future<void> done;
+        };
         struct hidden_entry {
             std::vector<float> hidden;
             std::vector<llama_pos> positions;
             llama_token token = LLAMA_TOKEN_NULL;
             bool has_token = false;
+            std::vector<float> gdn_key, gdn_value, gdn_gate, gdn_beta;
+            std::vector<uint8_t> gdn_conv;
+            size_t gdn_dim = 0, gdn_key_heads = 0, gdn_value_heads = 0;
+            bool gdn_ready = false;
+            std::unique_ptr<async_capture> capture;
         };
         std::vector<hidden_entry> journal;
         std::unique_ptr<placement_runtime> replay_runtime;
+        std::unique_ptr<llama_memory_transfer> transfer;
+        uint64_t recorded_frontier = 0;
+        size_t inflight_tokens = 0;
+        struct gpu_transition {
+            ggml_backend_ptr backend;
+            ggml_context_ptr ctx;
+            ggml_backend_buffer_ptr buffer;
+            ggml_tensor * transform = nullptr;
+            ggml_tensor * zero_state = nullptr;
+            ggml_tensor * identity_template = nullptr;
+            ggml_tensor * zero_template = nullptr;
+            size_t dim = 0, key_heads = 0, value_heads = 0, tokens = 0;
+        };
+        struct replay_result {
+            uint64_t frontier = 0;
+            size_t tokens = 0;
+            size_t fences = 0;
+            size_t compute_bytes = 0;
+            size_t gdn_target_bytes = 0;
+            size_t gdn_build_device_bytes = 0;
+            size_t gdn_operator_bytes = 0;
+            int64_t gdn_build_us = 0;
+            bool gdn_chained = false;
+            int64_t elapsed_us = 0;
+            std::vector<int64_t> steps;
+            std::unique_ptr<gpu_transition> reusable_gpu;
+        };
+        ggml_backend_ptr gdn_backend;
+        std::future<replay_result> replay_work;
+        struct gdn_build_result {
+            std::unique_ptr<llama_gdn_transition> transition;
+            std::unique_ptr<gpu_transition> gpu;
+            std::vector<hidden_entry> entries;
+            size_t device_bytes = 0;
+            int64_t elapsed_us = 0;
+        };
+        std::unique_ptr<llama_gdn_transition> gdn_transition;
+        std::unique_ptr<gpu_transition> gdn_gpu_transition;
+        std::vector<hidden_entry> gdn_entries;
+        std::future<gdn_build_result> gdn_build_work;
     };
+
+    std::vector<ggml_backend_dev_t> migration_layer_devices(int32_t first, int32_t end, ggml_backend_dev_t destination) const;
+    llama_decode_graph_stats last_decode_graph_stats;
+
+    bool warmup_placement_runtime(placement_runtime & runtime, uint32_t n_steps, uint64_t warmup_frontier);
+    std::unique_ptr<placement_runtime> create_layer_replay_runtime(const placement_runtime & candidate, int32_t first, int32_t end, bool isolate_backends);
+    void prepare_layer_replay(pending_migration & pending);
+    bool progress_layer_gdn(pending_migration & pending);
+    void finish_layer_gdn_capture(pending_migration::hidden_entry & entry, bool wait);
+    void poll_layer_gdn_capture(pending_migration & pending);
+    void record_migration_gdn_tensor(ggml_tensor * tensor);
+    pending_migration::replay_result apply_layer_gdn(pending_migration & pending,
+            std::unique_ptr<llama_gdn_transition> transition, std::vector<pending_migration::hidden_entry> entries);
+    pending_migration::gdn_build_result build_layer_gdn_gpu(ggml_backend_dev_t destination,
+            std::unique_ptr<pending_migration::gpu_transition> transition, std::vector<pending_migration::hidden_entry> entries);
+    pending_migration::replay_result apply_layer_gdn_gpu(pending_migration & pending,
+            std::unique_ptr<pending_migration::gpu_transition> transition, std::vector<pending_migration::hidden_entry> entries);
+    pending_migration::replay_result run_layer_replay(pending_migration & pending,
+            std::vector<pending_migration::hidden_entry> & entries, int32_t fail_after_tokens);
+    void publish_layer_replay(pending_migration & pending, const pending_migration::replay_result & result);
 
     placement_runtime & active_runtime();
     const placement_runtime & active_runtime() const;
@@ -370,7 +508,7 @@ private:
                        ggml_status & ret);
     ggml_status graph_compute(placement_runtime & runtime, ggml_cgraph * gf, bool batched);
     bool process_shadow_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype);
-    void record_migration_hidden(const llama_ubatch & ubatch, const llm_graph_result & result);
+    void record_migration_hidden(const llama_ubatch & ubatch, const llm_graph_result & result, bool early = false);
     ggml_cgraph * graph_reserve(
         placement_runtime & runtime,
         uint32_t n_tokens, uint32_t n_seqs, uint32_t n_outputs, const llama_memory_context_i * mctx, bool split_only = false, size_t * sizes = nullptr);
